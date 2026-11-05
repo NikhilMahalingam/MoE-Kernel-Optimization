@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+results/raw/*
+!results/raw/.gitkeep
+data/
+*.npy
+*.npz
