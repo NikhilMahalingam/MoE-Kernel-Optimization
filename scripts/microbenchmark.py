@@ -11,9 +11,9 @@ from moe_opencl.benchmark import measure_kernel
 from moe_opencl.device import build_kernel, create_runtime
 
 
-def run_case(context, queue, program, kernel_name, m, k, n, rng):
-    x = rng.normal(size=(m, k)).astype(np.float32)
-    w = rng.normal(size=(n, k)).astype(np.float32)
+def run_case(context, queue, program, kernel_name, x, w, repeats):
+    m, k = x.shape
+    n = w.shape[0]
     y = np.empty((m, n), dtype=np.float32)
     flags = cl.mem_flags
     xb = cl.Buffer(context, flags.READ_ONLY | flags.COPY_HOST_PTR, hostbuf=x)
@@ -28,7 +28,7 @@ def run_case(context, queue, program, kernel_name, m, k, n, rng):
     ref = x @ w.T
     error = float(np.max(np.abs(y - ref)))
     np.testing.assert_allclose(y, ref, rtol=1e-4, atol=1e-4)
-    result = measure_kernel(queue, kernel, size, args)
+    result = measure_kernel(queue, kernel, size, args, repeats=repeats)
     return {"kernel": kernel_name, "m": m, "k": k, "n": n,
             "max_error": error, **result}
 
@@ -39,8 +39,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=30)
     parser.add_argument("--output", type=Path, default=Path("results/raw/microbenchmark.csv"))
     args = parser.parse_args()
-    if any(m < 1 for m in args.ms):
-        parser.error("All token counts must be positive.")
+    if any(m < 1 for m in args.ms) or args.repeats < 1:
+        parser.error("Token counts and repetitions must be positive.")
     context, queue, device = create_runtime()
     print("Device:", device.name)
     programs = {
@@ -51,8 +51,10 @@ def main():
     rows = []
     for k, n in [(768, 3072), (3072, 768)]:
         for m in args.ms:
+            x = rng.normal(size=(m, k)).astype(np.float32)
+            w = rng.normal(size=(n, k)).astype(np.float32)
             for name, program in programs.items():
-                row = run_case(context, queue, program, name, m, k, n, rng)
+                row = run_case(context, queue, program, name, x, w, args.repeats)
                 rows.append(row)
                 print(name, (m, k, n), f"{row['kernel_ms']:.4f} ms")
     args.output.parent.mkdir(parents=True, exist_ok=True)
