@@ -11,6 +11,7 @@ dependencies = ["numpy>=1.24", "pyopencl>=2024.1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+benchmarks = ["matplotlib", "pandas", "numba", "nvtx"]
 
 [tool.setuptools.packages.find]
 include = ["moe_opencl*"]
