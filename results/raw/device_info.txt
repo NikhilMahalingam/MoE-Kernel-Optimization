@@ -1,0 +1,25 @@
+Windows-11-10.0.26300-SP0
+Python 3.14.4
+Platform: NVIDIA CUDA
+numpy 2.5.5
+pyopencl 2026.1.5
+numba 0.68.1
+name: NVIDIA GeForce RTX 3060
+vendor: NVIDIA Corporation
+driver_version: 621.47
+version: OpenCL 3.0 CUDA
+opencl_c_version: OpenCL C 1.2 
+max_compute_units: 28
+max_work_group_size: 1024
+max_work_item_sizes: [1024, 1024, 64]
+local_mem_size: 49152
+global_mem_size: 12884377600
+global_mem_cache_size: 802816
+GEMM tile=4, threads=16, max_wg=256, local_bytes=132
+GEMM tile=6, threads=36, max_wg=256, local_bytes=292
+GEMM tile=8, threads=64, max_wg=256, local_bytes=516
+GEMM tile=10, threads=100, max_wg=256, local_bytes=804
+GEMM tile=12, threads=144, max_wg=256, local_bytes=1156
+GEMM tile=16, threads=256, max_wg=256, local_bytes=2052
+GEMM tile=20, threads=400, max_wg=256, local_bytes=3204
+GEMM tile=24, threads=576, max_wg=256, local_bytes=4612

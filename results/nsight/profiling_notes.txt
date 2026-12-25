@@ -1,0 +1,4 @@
+Nsight Systems profiling notes
+Capture: Nsight Systems 2026.6.1; project .venv Python, -m benchmarks.profile_moe. CPU sampling, thread scheduling, NVTX, WDDM, GPU context switches, and GPU metrics at 10,000 Hz enabled; CUDA tracing disabled.
+Limitations: No individual OpenCL API or kernel-name rows were visible. The overhead view shows the enclosing submit/blocking-read range and GPU gaps, not individual dispatch or synchronization calls. GPU metrics are device-level, not kernel-attributed.
+Diagnostics: Nsight warns that NVTX collection may be incomplete and nvtxDomainDestroy used a wrong domain ID. Python PID 31436 had 481 NVTX events; system profiling may not have started correctly (152 system events). See Diagnostics Summary in the report.
