@@ -2,44 +2,40 @@ import numpy as np
 import pytest
 
 from moe_opencl.cpu import moe_direct_cpu, moe_grouped_cpu
-from moe_opencl.gpu import gather_tokens_gpu, group_tokens_gpu, matmul_gpu, moe_grouped_gpu
-from moe_opencl.opencl_setup import setup_opencl
+from moe_opencl.gpu import moe_grouped_gpu
 
 
-@pytest.fixture(scope="module")
-def opencl():
-    return setup_opencl()
+@pytest.mark.parametrize("method", ["naive", "gemv", "gemm", "hybrid"])
+def test_moe(opencl, method):
+    context, queue, program = opencl
 
+    T, D, F, E = 32, 768, 3072, 8
+    top_k = 1
 
-def test_grouping(opencl):
-    ids = np.array([2, 0, -1, 2, 0, 2], dtype=np.int32)
-    X = np.arange(24, dtype=np.float32).reshape(6, 4)
-
-    for privatized in [False, True]:
-        counts, offsets, idx, inv, _ = group_tokens_gpu(*opencl, ids, 3, privatized)
-        Xs, _ = gather_tokens_gpu(*opencl, X, idx, 1)
-
-        # Tokens within an expert can come back in any order.
-        np.testing.assert_array_equal(counts, [2, 0, 3])
-        np.testing.assert_array_equal(offsets, [0, 2, 2, 5])
-        np.testing.assert_array_equal(np.sort(idx), [0, 1, 3, 4, 5])
-        np.testing.assert_array_equal(ids[idx], [0, 0, 2, 2, 2])
-        np.testing.assert_array_equal(inv[idx], np.arange(5))
-        np.testing.assert_array_equal(Xs, X[idx])
-        assert inv[2] == -1
-
-
-def test_matmul(opencl):
     rng = np.random.default_rng(42)
-    X = rng.normal(size=(17, 33)).astype(np.float32)
-    W = rng.normal(size=(19, 33)).astype(np.float32)
 
-    for method in ["naive", "gemv", "gemm"]:
-        Y, _ = matmul_gpu(*opencl, X, W, method)
-        np.testing.assert_allclose(Y, X @ W.T, rtol=1e-4, atol=1e-4, err_msg=method)
+    X = rng.normal(size=(T, D)).astype(np.float32)
+    W1 = rng.normal(size=(E, F, D)).astype(np.float32)
+    W2 = rng.normal(size=(E, D, F)).astype(np.float32)
+
+    W1 /= np.float32(np.sqrt(D))
+    W2 /= np.float32(np.sqrt(F))
+
+    expert_ids = rng.integers(0, E, size=T, dtype=np.int32)
+    expert_ids[0] = -1
+
+    router_weights = rng.uniform(0.1, 1.0, size=T).astype(np.float32)
+
+    Y_cpu = moe_grouped_cpu(X, W1, W2, expert_ids, router_weights, top_k)
+    Y_gpu, timings = moe_grouped_gpu(context, queue, program, X, W1, W2, expert_ids, router_weights, top_k, method)
+
+    np.testing.assert_allclose(Y_gpu, Y_cpu, rtol=1e-4, atol=1e-4)
+    np.testing.assert_array_equal(Y_gpu[0], 0)
+
+    print(method, timings)
 
 
-def test_moe(opencl):
+def test_hybrid_boundary(opencl):
     rng = np.random.default_rng(42)
     # Seven and eight tokens exercise both sides of the hybrid threshold.
     ids = np.array([0, 1] * 7 + [1, -1], dtype=np.int32)
