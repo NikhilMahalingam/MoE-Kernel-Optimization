@@ -1,57 +1,53 @@
 # MoE Kernel Optimization
 
-Workload-aware OpenCL kernels for Mixture-of-Experts inference.
+This project benchmarks one mixture-of-experts layer in OpenCL. It uses synthetic top-1 routing with eight experts and FP32 projections from 768 to 3072 features and back. No model download or training is needed.
 
-The project begins with small FP32 matrix multiplication kernels for Switch-Base-8 expert dimensions. The first goal is correctness and reliable measurement. Token grouping, tuned tiling, and scheduling will follow after the reference kernels are validated.
+The hybrid method runs matrix-vector multiplication for experts with 1–7 tokens and tiled matrix multiplication for experts with 8 or more. Empty experts are skipped. On the RTX 3060, the 64-token skewed workload showed a 35.2% reduction in summed kernel time and a 6.4% reduction in resident wall time. The [report](docs/report.pdf) covers the other workloads and all 48 numerical comparisons.
 
 ## Setup
 
-Use native Windows or Linux with an NVIDIA OpenCL driver. These steps assume Python 3.10+ and a virtual environment.
+Run from the repository root with Python 3.10+ and an NVIDIA GPU with an OpenCL driver. See the [measured environment](environment.md).
 
-```bash
+```sh
 python -m venv .venv
-# Activate .venv with your shell's activation command
-python -m pip install -r requirements.txt
-python -m scripts.check_environment
-python -m pytest -q
-python -m scripts.microbenchmark --ms 1 2 4 8 --repeats 30
 ```
 
-The microbenchmark writes `results/raw/microbenchmark.csv`. Recorded GPU timings exclude buffer allocation and host/device transfers. `host_dispatch_ms` includes Python kernel submission and event waiting, but not input setup.
+Activate with `./.venv/Scripts/Activate.ps1` in Windows PowerShell or `source .venv/bin/activate` on Linux.
 
-## Current layout
+```sh
+python -m pip install -r requirements.txt
+python -m scripts.check_environment
+python -m pytest tests -q
+```
 
-- `kernels/probes.cl`: vector-add environment probe
-- `kernels/gemv.cl`: basic per-output FP32 reference kernel
-- `kernels/gemm.cl`: basic 2D-grid FP32 reference kernel
-- `moe_opencl/device.py`: NVIDIA device selection, profiling queue, and program build
-- `moe_opencl/benchmark.py`: shared correctness and timing helpers
-- `scripts/`: environment checks and reproducible microbenchmarks
-- `tests/`: small reference-kernel correctness tests
+## Run the benchmarks
 
-Both GEMV and GEMM kernels currently use straightforward scalar dot products. The kernels differ in work-item mapping, **not** yet in algorithmic optimization. Do not interpret these results as a tuned GEMV-versus-GEMM comparison.
+The scripts can overwrite the [recorded results](results/raw) and [plots](results/plots). Use a clean checkout for new runs.
 
-## Matrix convention
+```sh
+python -m benchmarks.benchmark_accuracy
+python -m benchmarks.benchmark_moe
+```
 
-Inputs are `X[M,K]` and weights are `W[N,K]`, stored row-major in FP32.
-Both kernels compute `Y[M,N] = X @ W.T`. This matches PyTorch's linear weight layout.
+Run the individual studies separately.
 
-The target Switch expert shapes are `K=768, N=3072` and `K=3072, N=768`. The token count `M` varies.
+```sh
+python -m benchmarks.device_info
+python -m benchmarks.benchmark_cpu
+python -m benchmarks.benchmark_grouping
+python -m benchmarks.benchmark_matmul
+python -m benchmarks.matmul_analysis
+python -m benchmarks.benchmark_gemv
+python -m benchmarks.benchmark_tiles
+python -m benchmarks.plot_tiles
+```
 
-## Measurement rules
+For profiling, run `python -m benchmarks.profile_moe`. The [profiling directory](results/nsight) contains OpenCL event logs and summaries. The raw system-wide trace is omitted.
 
-- Verify numerical correctness against NumPy before reporting latency.
-- Run warmups before collecting device profiling events.
-- Keep inputs and weights resident on the GPU during timed repetitions.
-- Compare kernels on identical arrays.
-- Benchmark on the RTX 3060 before making performance claims.
-- Add tuned local-memory tiling only after the reference implementation passes tests.
+The full pipeline uses `kernels/grouping.cl`, `kernels/matmul.cl` and `kernels/operations.cl`. The original standalone kernels remain available through `python -m scripts.microbenchmark`.
 
-## Planned next stages
+## Report
 
-1. Confirm runtime and record driver/hardware details in `environment.md`.
-2. Implement bandwidth and FP32 probes with checks against compiler optimization.
-3. Implement and test a true GEMV-style kernel.
-4. Implement and test tiled GEMM.
-5. Sweep `M=1,2,4,8,16,32,64,128,256`, then decide whether workload-dependent execution is justified.
-6. Only then integrate pretrained weights, routing traces, and token grouping.
+Run `pdflatex main.tex` twice from [docs/source](docs/source) with IEEEtran installed. The source uses the plots in this repository.
+
+The grouping kernels build on E4750 Homework 4. AI tools assisted with implementation, testing, debugging and editing. The accuracy benchmark was reconstructed from the course project conversation when consolidating the files.

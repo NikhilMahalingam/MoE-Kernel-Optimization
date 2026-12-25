@@ -1,0 +1,367 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite,amsmath,graphicx,booktabs}\usepackage{url}
+\begin{document}
+\title{Workload-Aware OpenCL Kernel Optimization for Mixture-of-Experts Inference}
+\author{\IEEEauthorblockN{Nikhil Mahalingam}
+\IEEEauthorblockA{Columbia University\\
+EECS E4750, Fall 2026 \quad Project NICK \quad nm3732}}
+\maketitle
+\begin{abstract}
+Uneven routing in a mixture-of-experts layer changes which GPU kernel executes each expert most efficiently. I implemented a single layer in OpenCL and varied the number of tokens assigned to each of eight experts on an RTX 3060. Parallel matrix-vector multiplication won at one, two and four tokens per expert. Tiled matrix multiplication won at every tested size from eight onward. At 256 tokens, a $12\times12$ tile ran $1.35\times$ faster than the default $16\times16$ tile. I then used the number of tokens per expert to choose between the two kernels. With 64 unevenly distributed tokens, this hybrid approach reduced summed kernel time by 35.2\% and resident wall time by 6.4\%, each relative to the fastest fixed method for that metric. A separate OpenCL trace showed that gaps between commands occupied 70.0\% of the hybrid pipeline span at the median. Kernel-only timing overstated the benefit of dynamic selection.
+\end{abstract}
+\begin{IEEEkeywords}
+OpenCL, mixture of experts, GPU computing, tiling, parallel reduction
+\end{IEEEkeywords}
+\section{Introduction}
+A mixture-of-experts (MoE) layer routes tokens to a subset of its feed-forward networks, or experts. In a top-one layer, a token uses one expert. A batch of 64 tokens distributed evenly across eight experts produces eight matrices with eight rows each. Concentrating the same batch on one expert produces one matrix with 64 rows. The useful arithmetic is the same, but the number of distinct weight matrices and kernel launches changes.
+
+I implemented the layer in OpenCL, from grouping tokens by expert through matrix multiplication and activation to restoring the outputs to their original order.
+
+I wanted to know how many tokens have to share an expert before a tiled matrix multiplication becomes faster than a parallel dot product. I also wanted to see how much of that advantage survives once the host dispatches work and the GPU moves tokens between stages. By supplying the assignments directly, I could change the distribution while keeping the model dimensions and total arithmetic fixed.
+
+\section{Related Work}
+Shazeer et al.~\cite{shazeer} introduced sparsely gated experts. Switch Transformers~\cite{switch} simplified routing by selecting a single expert per token. I use the dimensions of Switch-Base-8 and control the assignments directly to isolate execution cost from the quality of a learned routing policy.
+
+MegaBlocks~\cite{mega} uses block-sparse operations to handle uneven expert sizes without padding every expert to a uniform capacity or dropping excess tokens. ScatterMoE~\cite{scatter} reduces intermediate copies by letting its linear operation read scattered inputs. My implementation gathers rows into a dense buffer so I can measure the cost of reordering them separately from the cost of running the experts.
+
+Ohshima et al.~\cite{gemv} describe a matrix-vector kernel that divides a dot product among threads and reduces their partial sums. In CLBlast, Nugteren~\cite{clblast} tunes OpenCL matrix multiplication by varying the tile dimensions and the work assigned to each thread. I tested how the number of rows routed to each expert affects the choice between these approaches.
+
+\begin{figure}[t]
+\centering\includegraphics[width=.98\linewidth]{pipeline.pdf}
+\caption{Hybrid pipeline. Vertical arrows show execution order and horizontal arrows identify GPU outputs. The host reads only the offsets. The final kernel restores token order and applies the routing weights.}
+\label{fig:pipe}
+\end{figure}
+\section{Parallel Implementation}
+\subsection{Expert computation}
+Let $T$ denote total tokens and $M_e$ the number accepted by expert $e$. Each input row has $D=768$ features, and the hidden dimension is $F=3072$. For token $t$ assigned to expert $e$ with weight $p_t$, the output is
+\begin{equation}
+y_t=p_t\,\mathrm{ReLU}(x_t W_{1,e}^{\mathsf T}) W_{2,e}^{\mathsf T}.
+\end{equation}
+Weights use an output-by-input layout. Each expert holds $2DF$ FP32 values. The eight experts occupy 144 MiB, or approximately 151 MB. Figure~\ref{fig:pipe} shows how PyOpenCL coordinates the computation.
+
+\subsection{Grouping and restoring tokens}
+I adapted the naive and privatized histogram and scatter kernels from E4750 Homework 4~\cite{hw}. The naive histogram increments a global counter for each accepted assignment. With privatization, a work-group first accumulates counts in local memory. After a barrier, it adds each nonzero bin to the global histogram. For eight experts, a single work-item computes the exclusive prefix sum. Nine offsets delimit the eight consecutive segments.
+
+The naive scatter uses a global atomic increment to obtain a unique position within an expert's segment. The privatized scatter assigns local ranks, then reserves a contiguous range with one global atomic operation per nonempty bin per work-group. Each accepted token records both its sorted position and the inverse mapping. Dropped assignments receive an invalid inverse index and are skipped during combination.
+
+For example, assignments $(2,0,2,1,0,2)$ yield counts $(2,1,3)$ and offsets $(0,2,3,6)$. One valid ordering is $(1,4,3,0,2,5)$. Token zero retrieves row three in this ordering. Atomic operations may change the order within a segment, so correctness depends on consistent mappings.
+
+Gather uses a two-dimensional grid. Adjacent work-items copy neighboring features of one token, allowing the GPU to coalesce memory requests. A token may move to a different row, but accesses within that row remain contiguous. Combination uses the inverse index and routing weight. Each work-item owns an output element, avoiding output atomics.
+
+\subsection{Three matrix multiplication kernels}
+For $X$ of shape $M\times K$ and $W$ of shape $N\times K$, all three kernels compute $Y=XW^{\mathsf T}$. The naive kernel assigns one output element to a work-item, which accumulates its dot product sequentially. It provides a parallel baseline without explicit inter-thread reuse.
+
+The matrix-vector (GEMV) kernel assigns a 128-thread work-group to each output element. Thread $i$ accumulates products at indices $i,i+128,\ldots$. Neighboring threads read consecutive input and weight values. A tree reduction combines 128 partial sums in local memory over seven steps. This exposes parallel work even for a single row, but separate groups cannot explicitly share weight tiles across tokens.
+
+The tiled matrix-matrix (GEMM) kernel assigns a $16\times16$ work-group to an output tile. Threads cooperatively load one input tile and one weight tile into local memory~\cite{clblast}. A barrier separates the loads from computation. A second barrier prevents writes to the next tile while other threads are still reading. With a full tile, each staged weight can serve 16 token rows. With one token, only one of the 16 output rows is useful.
+
+\begin{table}[t]
+\caption{Work-group configuration and explicit local storage}
+\label{tab:mem}\centering
+\begin{tabular}{@{}lrl@{}}\toprule
+Kernel & Threads/group & Local arrays per group\\\midrule
+Privatized count & 256 & $256$ counters, 1 KiB\\
+Privatized scatter & 256 & Two arrays, 2 KiB\\
+Prefix sum & 1 & None\\
+Gather and combine & $32\times8$ & None\\
+GEMV & 128 & 128 partial sums, 512 B\\
+Tiled GEMM & $16\times16$ & Two FP32 tiles, 2 KiB\\\bottomrule
+\end{tabular}
+\end{table}
+Table~\ref{tab:mem} gives source-level storage for the kernel designs. The grouping arrays reserve space for 256 experts even though the workload uses eight. These byte counts cover explicit local arrays.
+
+\begin{figure}[t]
+\centering\includegraphics[width=.98\linewidth]{decision.pdf}
+\caption{Flowchart for selecting a kernel on the host. The same rule applies independently to both projections.}
+\label{fig:dispatch}
+\end{figure}
+\subsection{Workload-aware dispatch}
+The host subtracts consecutive offsets to obtain $M_e$ and skips empty experts (Fig.~\ref{fig:dispatch}). In hybrid mode it selects GEMV for $1\leq M_e<8$ and GEMM for $M_e\geq8$, using the crossover observed in the baseline sweep. I launch the first projection for each active expert, apply ReLU to the entire hidden buffer in one kernel, and then launch the second projection for each expert. With $A$ active experts this requires $2A$ matrix kernel launches, regardless of which method the host selects.
+\section{Experimental Method}
+\subsection{Hardware and workloads}
+I ran the experiments on Windows 11 with a Ryzen 5 5600X and a GeForce RTX 3060 (12 GB, 28 compute units, 48 KiB of local memory per work-group). NVIDIA driver 621.47 reported OpenCL 3.0 and OpenCL C 1.2. I used Python 3.14.4, NumPy 2.5.5, Numba 0.68.1 and PyOpenCL 2026.1.5 with an in-order profiling queue. The host compiles each tile or reduction width into the OpenCL source before timing. All experiments use FP32 and synthetic data generated with NumPy seed 42. For the full layer, normal weights are scaled by the inverse square root of the input width. Routing weights are uniform between 0.1 and 1.0.
+
+The baseline matrix experiment uses powers of two from 1 to 256 rows for both projections. A second experiment varies the first projection's tile edge and reduction width. It holds $K=768$ and $N=3072$ fixed. The two sweeps use unscaled normal weights. The baseline and the sweeps are separate runs. Grouping tests use 128 to 16,384 tokens with balanced or single-expert routing. The appendix includes all 22 finalized benchmark plots.
+
+The layer experiment uses $T\in\{1,8,32,64,128,256,512\}$. Balanced assignments cycle through eight experts. Skewed routing assigns $\max(1,\lfloor 0.8T\rfloor)$ tokens to expert zero and samples the others from experts one through seven. Single-expert routing sends all tokens to expert zero. For $T\geq64$, mixed routing fixes the first seven counts at $(1,2,3,4,6,8,16)$ and assigns the remaining $T-40$ tokens to the last expert. Smaller mixed batches use random IDs and are excluded from the controlled mixed comparison. Assignments are shuffled and shared across the four methods for a given workload.
+
+\subsection{Timing Boundaries}
+
+I ran five warm-ups and recorded the median of 20 timed repetitions for each GPU configuration. For the full layer I shuffled the four methods within each repetition. The serial CPU baseline used a Numba-compiled triple loop~\cite{numba} with an FP32 accumulator. I compiled it with one untimed call and took the median of five timed calls.
+
+For each layer run, I summed the OpenCL event durations for grouping, both projections, ReLU and combination (\emph{kernel time}). The \emph{pipeline span} ran from the start of the first buffer reset to the end of the combine kernel, including the offset copy and gaps between commands. I measured \emph{resident wall time} on the host from the start of the layer call until the queue finished. This includes submission and synchronization. Buffers, inputs and weights were already on the GPU, and I downloaded the output afterward.
+
+\subsection{Numerical checks}
+I checked the baseline projections against NumPy and the full layer against an FP64 CPU reference using the same inputs and weights. Each output $y$ had to satisfy $|y-r|\leq10^{-4}+10^{-4}|r|$ for reference $r$. I tested the four default methods at 8, 64, 256 and 512 tokens under balanced, skewed and single-expert routing. Separate tests checked token permutations, counts, gathered rows and zero output for a dropped token. The tuning sweeps measured time only.
+
+\subsection{Performance metrics}
+For one projection, I count one multiply and one add per inner-loop iteration. With time $t$ in seconds, the operation count $C$, minimum array traffic $B$, and ideal arithmetic intensity $I$ are
+\begin{equation}
+C=2MNK,\quad B=4(MK+NK+MN),\quad I=C/B.
+\end{equation}
+Throughput is $C/t$ and effective bandwidth is $B/t$. The byte model counts each input and weight once and each output once.
+
+\section{Results}
+\begin{figure}[t]
+\centering\includegraphics[width=\linewidth]{throughput.pdf}
+\caption{First projection ($768\rightarrow3072$). Each point uses the median kernel duration. The preferred kernel changes between four and eight rows.}
+\label{fig:perf}
+\end{figure}
+\begin{table}[t]
+\caption{Median time for each projection in microseconds}
+\label{tab:single}\centering
+\begin{tabular}{@{}rrrrr@{}}\toprule
+&\multicolumn{2}{c}{First projection}&\multicolumn{2}{c}{Second projection}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+$M$ & GEMV & GEMM & GEMV & GEMM\\\midrule
+1 & 41.92 & 154.58 & 40.96 & 193.54\\
+4 & 128.35 & 154.62 & 124.96 & 193.39\\
+8 & 237.57 & 153.97 & 237.47 & 186.37\\
+16 & 464.38 & 191.87 & 461.82 & 183.73\\
+256 & 7221.76 & 2007.04 & 7216.59 & 2071.41\\\bottomrule
+\end{tabular}
+\end{table}
+\subsection{When does tiling pay off?}
+At one row, first-projection GEMV was $3.69\times$ faster than tiled GEMM. Its effective bandwidth was 225.5 GB/s. Tiled GEMM took approximately 154 microseconds from one through eight rows. Across that range, the number of output row tiles remains one. Additional tokens use more rows of an already allocated tile. GEMV instead launches more reduction groups as the row count grows.
+
+Both projections favored GEMV at four rows and GEMM at eight (Table~\ref{tab:single}). I used eight as the switching point because it was the first measured size at which GEMM won. At 256 rows, first-projection GEMM reached 601.9 GFLOP/s, compared with 167.3 for GEMV and 187.3 for the naive kernel (Fig.~\ref{fig:perf}).
+
+\subsection{Serial CPU comparison}
+\begin{figure}[t]
+\centering\includegraphics[width=\linewidth]{speed.pdf}
+\caption{First projection. Ratios compare the median serial loop time with individual GPU kernel durations at matching dimensions. Transfers and host dispatch are excluded from the GPU measurements.}
+\label{fig:cpu}
+\end{figure}
+\begin{table}[t]
+\caption{Serial CPU and default GPU projection times (ms)}
+\centering\begin{tabular}{@{}rrrrrr@{}}\toprule
+Layer & $M$ & CPU & GEMV & GEMM & CPU / fastest GPU\\\midrule
+1 &1&1.463&0.0419&0.1546&$34.9\times$\\
+1 &8&11.718&0.2376&0.1540&$76.1\times$\\
+1 &64&93.137&1.8174&0.5233&$178.0\times$\\
+1 &256&374.267&7.2218&2.0070&$186.5\times$\\
+2 &1&1.647&0.0410&0.1935&$40.2\times$\\
+2 &8&12.116&0.2375&0.1864&$65.0\times$\\
+2 &64&97.567&1.8156&0.5499&$177.4\times$\\
+2 &256&388.910&7.2166&2.0714&$187.8\times$\\\bottomrule
+\end{tabular}\label{tab:cpu}
+\end{table}
+Table~\ref{tab:cpu} and Fig.~\ref{fig:cpu} compare the serial loop with the three default parallel kernels. On the first projection, quadrupling the row count from 64 to 256 increased CPU time from 93.14 to 374.27 ms. GEMM time grew from 0.523 to 2.007 ms, so its relative advantage was already close to a plateau at 64 rows. For one row, GEMV gave the largest ratio.
+
+\subsection{Local memory, work-group size, and tile boundaries}
+\begin{table}[t]
+\caption{First-projection GEMV sweep. Times in microseconds}
+\centering\begin{tabular}{@{}rrrrrr@{}}\toprule
+Threads & Array B & Reported B & $M=1$ & $M=4$ & $M=32$\\\midrule
+8 &32&36&77.30&257.50&1932.77\\
+16&64&68&46.08&145.41&1047.04\\
+32&128&132&79.87&164.61&919.55\\
+64&256&260&90.11&125.44&922.62\\
+128&512&516&93.70&158.61&921.60\\
+256&1024&1028&56.26&161.79&1170.43\\\bottomrule
+\end{tabular}\label{tab:gemv}
+\end{table}
+The reduction uses $4G$ bytes of explicit local storage for $G$ work-items. At $G=8$, each work-item processes 96 of the 768 features. At $G=256$, each handles only three, but the reduction requires eight synchronized stages instead of three. Table~\ref{tab:gemv} shows how this trade-off changes with workload. Sixteen threads gave the shortest single-row time within this sweep. At four rows, 64 threads won. At 32 rows, widths 32 through 128 fell within 0.4\% of each other. The largest group did not win any of these three cases.
+
+\begin{table}[t]
+\caption{GEMM tile sweep at 256 rows, first projection}
+\centering\begin{tabular}{@{}rrrrrr@{}}\toprule
+Edge & Threads & Array B & Reported B & Time (ms) & GFLOP/s\\\midrule
+4&16&128&132&6.143&196.6\\
+6&36&288&292&3.762&321.1\\
+8&64&512&516&2.507&481.9\\
+10&100&800&804&1.906&633.6\\
+12&144&1152&1156&1.482&815.2\\
+16&256&2048&2052&2.003&603.1\\
+\bottomrule
+\end{tabular}\label{tab:tile}
+\end{table}
+I tested six square tile sizes at 20 row counts each (Table~\ref{tab:tile}). For a tile edge $B$, the two FP32 arrays occupy $8B^2$ bytes. In both the GEMV and GEMM sweeps, OpenCL reported four more bytes per group than the explicit arrays and zero private bytes per work-item~\cite{cl}.
+
+At 256 rows, the $12\times12$ tile reached 815.2 GFLOP/s, a $1.35\times$ speedup over $16\times16$. Increasing the edge from 12 to 16 reduces the number of iterations over $K$ from 64 to 48, yet increases the group size from 144 to 256 threads. Full-layer timings use the original $16\times16$ kernel.
+
+\begin{figure}[t]
+\centering\includegraphics[width=\linewidth]{edge.pdf}
+\caption{First-projection latency just below, at and above each tile boundary. Each cluster uses row counts $M=B-1,B,B+1$ for its own tile edge $B$.}\label{fig:edge}
+\end{figure}
+Threads load zeros for invalid elements and reach both barriers. Only valid outputs are stored. All six kernels slowed when $M$ rose from $B$ to $B+1$ (Fig.~\ref{fig:edge}). The increases ranged from 17.6\% for $B=12$ to 93.1\% for $B=6$.
+
+For $B=16$, going from 16 to 17 tokens doubles the group count from 192 to 384. Only 17 of 32 scheduled rows are useful. Latency rose from 186.88 to 311.30 microseconds (66.6\%) for 6.25\% more useful work. At $B=12$, both inputs require two row tiles and took about 163 microseconds. With ten rows the 10-wide tile won, but adding one row raised its time from 98.26 to 175.10 microseconds, making the 12-wide tile faster.
+
+\subsection{Grouping and memory transfers}
+\begin{table}[t]
+\caption{Grouping at 16,384 balanced tokens, in milliseconds}
+\label{tab:group}\centering
+\begin{tabular}{@{}llrr@{}}\toprule
+Algorithm & Execution mode & Kernel sum & Wall time\\\midrule
+Naive & Host wrappers & 0.498 & 33.123\\
+Naive & Round trip & 0.444 & 34.692\\
+Naive & Resident & 0.419 & 1.546\\
+Privatized & Host wrappers & 0.442 & 28.266\\
+Privatized & Round trip & 0.451 & 29.324\\
+Privatized & Resident & 0.447 & 1.575\\\bottomrule
+\end{tabular}
+\end{table}
+The host path returns grouping results before gathering. The round-trip path chains GPU operations and downloads the results. The resident path reuses device buffers and leaves outputs on the GPU. At 16,384 tokens, the gathered FP32 array alone occupies 48 MiB. Table~\ref{tab:group} shows a $21.42\times$ wall-time ratio between the naive host and resident paths. Their kernel sums differ by only $1.19\times$. Much of the saving therefore occurs outside the timed kernels, where the paths differ in allocation, copying, and synchronization.
+
+At 16,384 tokens, the effect of privatization depended on how many threads updated the same counter. With all tokens assigned to one expert, resident grouping time fell from 0.683 to 0.628 ms. When tokens were evenly distributed across eight counters, the same change increased time from 0.419 to 0.447 ms.
+\subsection{Full-layer profiling}
+\begin{figure}[t]
+\centering\includegraphics[width=\linewidth]{latency.pdf}
+\caption{Resident wall time for the three fixed strategies under balanced routing. All active experts use the same kernel type.}
+\label{fig:wall}
+\end{figure}
+\begin{table}[t]
+\caption{Resident wall time at 512 tokens (ms)}
+\centering\begin{tabular}{@{}lrrrr@{}}\toprule
+Routing & Naive & GEMV & GEMM & Hybrid\\\midrule
+Balanced &28.425&31.127&10.457&10.328\\
+Skewed &29.531&31.386&11.507&11.431\\
+Mixed &30.821&33.098&13.538&13.385\\
+Single &29.770&33.611&11.078&11.515\\\bottomrule
+\end{tabular}\label{tab:full}
+\end{table}
+At 512 balanced tokens, each expert processes 64 rows. GEMM reduced the kernel sum from 26.641 to 8.746 ms and wall time from 28.425 to 10.457 ms. These are $3.05\times$ and $2.72\times$ speedups over the naive kernel, respectively. The two projections took 4.167 and 4.378 ms, while grouping and gathering together took 0.057 ms. Table~\ref{tab:full} shows that GEMM also won among fixed strategies for the other three distributions at 512 tokens.
+
+The smaller batches in Fig.~\ref{fig:wall} reveal a different constraint. Moving from one to eight balanced tokens raises the number of active experts from one to eight. For eight tokens, the fixed GEMV and GEMM kernel sums were 0.842 and 2.926 ms, but their wall times were 7.757 and 7.676 ms. Per-expert dispatch costs and synchronization can therefore obscure a large difference in GPU execution time.
+
+\begin{figure}[t]
+\centering\includegraphics[width=\linewidth]{gain.pdf}
+\caption{Hybrid speedup relative to the fastest fixed method for each metric. The dashed line marks parity. The first seven expert loads stay fixed as the eighth grows.}\label{fig:gain}
+\end{figure}
+\begin{figure*}[t]
+\centering
+\newcommand{\moeview}[1]{%
+\includegraphics[width=.89\linewidth]{#1}\par}
+{\small (a) Hybrid dispatch}\par
+\moeview{02_hybrid_skewed.png}
+\vspace{4pt}
+{\small (b) Fixed tiled GEMM}\par
+\moeview{03_gemm_skewed.png}
+\caption{Nsight Systems traces for 64 skewed tokens, repetition 7. Each panel pairs device-wide GPU metrics sampled at 10 kHz with the aligned NVTX ranges on the Python thread. Intermediate rows are omitted. The orange range includes the blocking offset read and host submission of the remaining commands.}
+\label{fig:moegaps}
+\end{figure*}
+\subsection{Hybrid selection versus the best fixed policy}
+For each timing metric, I divide the fastest median among naive, GEMV, and GEMM by the hybrid median for the same workload. Values above one favor hybrid. The best fixed method may differ between the two timing metrics.
+
+\begin{table}[t]
+\caption{Hybrid comparison at 64 tokens (ms). Fixed columns use the fastest fixed method for each metric.}
+\centering\begin{tabular}{@{}lrrrr@{}}\toprule
+&\multicolumn{2}{c}{Kernel sum}&\multicolumn{2}{c}{Wall time}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Routing&Fixed&Hybrid&Fixed&Hybrid\\\midrule
+Balanced&2.778&2.790&7.508&7.554\\
+Skewed&3.174&2.058&7.250&6.790\\
+Mixed&3.154&2.415&8.166&7.970\\
+Single&1.155&1.182&3.916&3.932\\\bottomrule
+\end{tabular}\label{tab:hybrid}
+\end{table}
+At 64 skewed tokens the eight experts received $(51,3,4,1,3,1,0,1)$ rows. Hybrid used GEMM for one expert and GEMV for six, skipping the empty expert. This gave the largest gain among the four distributions at this batch size (Table~\ref{tab:hybrid}). Hybrid reduced the kernel sum by 35.2\% relative to fixed GEMM. Wall time fell by 6.4\% relative to fixed GEMV. At 32 skewed tokens, hybrid achieved the largest kernel ratio in the study, $1.62\times$, but wall time rose slightly from 6.927 to 7.029 ms. A kernel-only comparison would have reversed the conclusion for this workload.
+
+The controlled mixed case gives five experts fewer than eight tokens and three experts at least eight. At 64 tokens, hybrid reduced the kernel sum by 0.739 ms but saved only 0.196 ms of wall time. As the total rose from 64 to 512, the largest expert grew from 24 to 472 rows, while the five small experts still processed only 16 rows combined. The kernel ratio declined from $1.31\times$ to $1.03\times$ (Fig.~\ref{fig:gain}). The cost shared by both policies increasingly dominates the opportunity to switch.
+
+\subsection{Numerical accuracy of the full layer}
+\begin{table}[!t]
+\caption{Worst errors across 12 workloads per method. Each error column reports its own maximum in units of $10^{-6}$.}
+\label{tab:accuracy}
+\centering
+\begin{tabular}{@{}lrrrr@{}}\toprule
+Method & Max. absolute & MAE & RMSE & Passed\\\midrule
+Naive & 5.365 & 0.310 & 0.432 & 12/12\\
+GEMV & 0.493 & 0.049 & 0.064 & 12/12\\
+GEMM & 5.365 & 0.310 & 0.432 & 12/12\\
+Hybrid & 5.365 & 0.310 & 0.432 & 12/12\\\bottomrule
+\end{tabular}
+\end{table}
+All 48 comparisons passed. Table~\ref{tab:accuracy} summarizes the largest absolute difference, mean absolute error (MAE) and root mean squared error (RMSE) over the output elements of each workload. The largest difference, $5.37\times10^{-6}$, occurred when one expert received all 512 tokens. Even this error was below the absolute tolerance of $10^{-4}$.
+
+GEMV had the smallest maximum error on all 12 workloads. Its tree reduction changes the order in which partial sums are rounded. Hybrid matched GEMV's maximum error when each expert received one token and matched GEMM's when each received eight, as expected from the dispatch rule.
+
+\subsection{Time Between OpenCL Commands}
+
+\begin{table}[t]
+\centering
+\caption{OpenCL event timings for 64 skewed tokens. Each column reports the median of 20 repetitions.}
+\label{tab:moegaps}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Method & Kernels (ms) & Gaps (ms) & Span (ms) & Gap share\\
+\midrule
+Naive & 4.995 & 2.793 & 7.932 & 33.9\%\\
+GEMV & 4.161 & 4.477 & 8.626 & 48.5\%\\
+GEMM & 3.449 & 4.776 & 8.585 & 57.1\%\\
+Hybrid & 2.395 & 5.495 & 7.784 & 70.0\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For 64 skewed tokens, hybrid spent 2.058 ms in kernels over a 6.733 ms pipeline span in the original benchmark. To locate the difference, I repeated the workload and logged each command's timestamps. For each run I summed the intervals from one command's end to the next command's start, treating resets and copies as commands. I divided that sum by the pipeline span and took the median fraction across 20 runs.
+
+Hybrid had the shortest kernel time but the largest gap share (Table~\ref{tab:moegaps}). Its median total gap between consecutive experts within a projection, summed over both projections, was 2.847 ms. The offset copy took only $0.896\,\mu$s at the median, yet the first expert started a median of $390\,\mu$s after the copy finished.
+
+In the Nsight Systems 2026.6.1 capture (Fig.~\ref{fig:moegaps}), bursts of GPU activity overlap the orange host submission range, which includes a blocking read of nine offsets.
+
+\section{Discussion}
+\subsection{Comparison with other papers and hardware limits}
+\begin{figure}[t]
+\centering\includegraphics[width=\linewidth]{roofline.pdf}
+\caption{First projection against the nominal RTX 3060 FP32 roofline. The curves use the baseline sweep. The triangle marks the separate 256-row tile experiment.}
+\label{fig:roof}
+\end{figure}
+I used the roofline model~\cite{roof} to estimate how much of the GPU's capacity these kernels use. For a 12 GB RTX 3060, 3,584 cores at a reference boost clock of 1.777 GHz give 12.74 TFLOP/s when each core issues one FP32 fused multiply-add per cycle~\cite{board}. A 192-bit interface at 15 Gb/s per pin gives 360 GB/s~\cite{memory}. Dividing the two rates places the ridge at 35.4 FLOPs/byte (Fig.~\ref{fig:roof}).
+
+At one row the ideal intensity was 0.50 FLOPs/byte. GEMV delivered 225.5 GB/s of effective bandwidth, about 63\% of nominal peak. The intensity rose from 29.0 at 64 rows to 53.0 at 128, crossing the ridge, and reached 90.4 at 256. Yet the default GEMM gained only 4\% in throughput from 64 to 256 rows. At 256 rows it reached 4.7\% of nominal FP32 peak, and the best tile reached 6.4\%.
+
+The byte model assumes perfect reuse, whereas each work-group loads its own weight tile. At 256 rows, 16 different row groups request the same weight tile with the default width. CLBlast~\cite{clblast} also varies the number of output elements computed by each work-item. I computed one. Computing a small block per work-item would let me reuse values in registers and test whether the extra reuse offsets the additional register demand.
+
+MegaBlocks~\cite{mega} groups irregular work into sparse blocks, while ScatterMoE~\cite{scatter} addresses the cost of moving activations. At 512 balanced tokens my entire grouping stage, including the gather, took only 0.057 ms of the 8.746 ms GEMM kernel sum, about 0.66\%. At 64 skewed tokens, the gaps between expert kernels alone totaled several milliseconds. For these workloads I would prioritize grouping the expert launches, then measure whether removing the separate gather adds a further benefit.
+
+\subsection{Problems faced and limitations}
+The device reported a maximum of 1,024 work-items per group, but the compiled GEMM kernel allowed only 256. I used six supported sizes through $16\times16$. Changing tile width changes both thread count and local storage. I cannot separate the effects of occupancy and data reuse from these timings, and the memory queries do not reveal register use. Likewise, the grouping times include the gather, so they do not directly measure atomic contention.
+
+The same 128-thread GEMV kernel took $41.92\,\mu$s for one row in the baseline and $93.70\,\mu$s in the tuning sweep. Even when hybrid and GEMM ran identical kernels at 512 balanced tokens, wall times differed slightly. I saved only medians, so I cannot explain the discrepancy or tell whether the 0.102 ms difference at 32 skewed tokens exceeds normal variation. I would interleave configurations and keep individual timings in a repeat study.
+
+The roofline assumes perfect reuse. Confirming a compute bottleneck requires measured traffic. I compared designs with prior work and timed only my own implementations. CPU ratios cover single projections. I tested synthetic inputs on one GPU and did not sample five through seven rows in the crossover sweep.
+
+Nsight flagged potentially incomplete NVTX and system traces. The screenshots show device-wide activity, so I used a separate OpenCL log for timing. A gap on one queue cannot establish GPU idleness or distinguish Python overhead from driver or scheduling delays.
+
+\subsection{Insights gained}
+The $12\times12$ tile beat $16\times16$ at 256 rows, but $10\times10$ won at ten rows. Local counters also helped only under specific conditions. When tokens spread across eight experts, reducing global contention did not pay for initializing local bins and synchronizing the group.
+
+At 32 skewed tokens, kernel timing favored hybrid while wall time narrowly favored fixed GEMV. I would use wall time to select the dispatch rule and kernel timings to decide what to optimize.
+
+\newpage
+\section{Conclusion}
+For both projections, GEMV won at four tokens per expert and tiled GEMM won at eight. At 256 rows, the $12\times12$ tile was $1.35\times$ faster than $16\times16$ on the first projection. For 16,384 balanced tokens, keeping grouping buffers on the GPU gave a $21.4\times$ wall-time speedup over host wrappers using the same naive kernels.
+
+At 64 skewed tokens, hybrid dispatch reduced kernel time by 35.2\% and wall time by 6.4\%. I would next test whether one launch per projection reduces the gaps between experts.
+
+\begin{thebibliography}{00}
+\bibitem{shazeer} N. Shazeer et al., ``Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer,'' in \emph{Proc. ICLR}, 2017.
+\bibitem{switch} W. Fedus, B. Zoph, and N. Shazeer, ``Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity,'' \emph{J. Mach. Learn. Res.}, vol. 23, no. 120, pp. 1--39, 2022.
+\bibitem{mega} T. Gale, D. Narayanan, C. Young, and M. Zaharia, ``MegaBlocks: Efficient Sparse Training with Mixture-of-Experts,'' in \emph{Proc. MLSys}, 2023.
+\bibitem{scatter} S. Tan, Y. Shen, R. Panda, and A. Courville, ``Scattered Mixture-of-Experts Implementation,'' arXiv:2403.08245, 2024.
+\bibitem{gemv}
+S. Ohshima, I. Yamazaki, A. Ida, and R. Yokota,
+``Optimization of Hierarchical Matrix Computation on GPU,''
+in \emph{Supercomputing Frontiers}, Springer,
+2018, pp. 274--292,
+doi: 10.1007/978-3-319-69953-0\_16.
+\bibitem{clblast}
+C. Nugteren, ``CLBlast: A Tuned OpenCL BLAS Library,''
+in \emph{Proc. International Workshop on OpenCL (IWOCL)},
+2018, doi: 10.1145/3204919.3204924.
+\bibitem{hw} Columbia University, EECS E4750, Homework 4, Fall 2026, course assignment on token counting and scattering.
+\bibitem{numba}
+S. K. Lam, A. Pitrou, and S. Seibert,
+``Numba: A LLVM-Based Python JIT Compiler,''
+in \emph{Proc. Second Workshop on the LLVM Compiler
+Infrastructure in HPC}, 2015, pp. 1--6,
+doi: 10.1145/2833157.2833162.
+\bibitem{cl} Khronos Group, \emph{OpenCL Reference Pages}, \texttt{clGetKernelWorkGroupInfo}, OpenCL API specification.
+\bibitem{roof} S. Williams, A. Waterman, and D. Patterson, ``Roofline: An insightful visual performance model for multicore architectures,'' \emph{Commun. ACM}, vol. 52, no. 4, pp. 65--76, 2009, doi: 10.1145/1498765.1498785.
+\bibitem{board} PNY, \emph{GeForce RTX 3060 12GB Dual Fan}, specifications. [Online]. Available: \url{https://www.pny.com/geforce-rtx-3060-12gb-models}
+\bibitem{memory} MSI, \emph{GeForce RTX 3060 VENTUS 2X 12G OC}, specifications. [Online]. Available: \url{https://www.msi.com/Graphics-Card/GeForce-RTX-3060-VENTUS-2X-12G-OC/Specification}
+\end{thebibliography}
+\input{appendix}
+\end{document}

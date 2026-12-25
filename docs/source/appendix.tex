@@ -1,0 +1,60 @@
+\onecolumn
+\appendix[All Finalized Benchmark Plots]
+\makeatletter
+\newcommand{\plotpair}[3]{%
+\par\noindent\begin{minipage}{\linewidth}
+\def\@captype{figure}%
+\centering
+\includegraphics[height=.246\textheight,width=.487\linewidth,keepaspectratio]{../../results/plots/#1.png}\hfill
+\includegraphics[height=.246\textheight,width=.487\linewidth,keepaspectratio]{../../results/plots/#2.png}
+\caption{#3}
+\end{minipage}\par}
+\makeatother
+\newcommand{\plothead}[1]{\par\noindent{\large\bfseries #1}\par\smallskip}
+\plothead{Expert matrix multiplication}
+The left column shows the first projection from 768 to 3,072 features. The right column shows the second projection back to 768. Both projections perform the same number of multiply-adds per token, but their dot products have different lengths.
+\vfill
+\plotpair{matmul_layer1_time}{matmul_layer2_time}{Kernel time for each projection. GEMV leads at small row counts, while the tiled kernel scales better as more tokens share an expert.}
+\vfill
+\plotpair{matmul_layer1_gflops}{matmul_layer2_gflops}{Useful throughput counts two operations per multiply-add and excludes work performed on padded entries.}
+\vfill
+\plotpair{matmul_layer1_bandwidth}{matmul_layer2_bandwidth}{Effective bandwidth uses the minimum array traffic per call. A fall in this ratio can accompany increased weight reuse.}
+\clearpage
+\plothead{CPU reference, arithmetic intensity and kernel tuning}
+The first row establishes the serial baseline and the opportunity for data reuse. The next two rows show how the choice of work-group size and the distribution of tokens affect the GPU kernels.
+\vfill
+\plotpair{cpu_matmul}{arithmetic_intensity}{Serial CPU time for both projections (left) and ideal arithmetic intensity for the same dimensions (right).}
+\vfill
+\plotpair{gemv_groups}{tile_comparison}{First-projection sweeps over six GEMV work-group sizes (left) and six GEMM tile widths (right). The largest tile uses 256 work-items.}
+\vfill
+\plotpair{grouping_balanced_kernel}{grouping_single_expert_kernel}{Resident grouping kernel time for balanced routing (left) and single-expert routing (right). At 16,384 tokens, privatization helps only when all assignments share a counter.}
+\clearpage
+\plothead{Wall time for grouping and the full layer}
+The top panels include the cost of moving data in the host and round-trip implementations. The four panels below compare the complete resident layer under the same four routing distributions used in Section V.
+\vfill
+\plotpair{grouping_balanced_wall}{grouping_single_expert_wall}{Grouping wall time under balanced (left) and single-expert routing (right). Host wrappers return intermediate results, while the resident path keeps the gathered activations on the GPU.}
+\vfill
+\plotpair{moe_balanced_latency}{moe_skewed_latency}{Resident layer latency under balanced (left) and skewed routing (right). The hybrid curve includes the cost of selecting the implementation for each active expert.}
+\vfill
+\plotpair{moe_mixed_latency}{moe_single_latency}{Mixed (left) and single-expert routing (right). The controlled mixed pattern begins at 64 tokens. At smaller sizes the mixed benchmark samples random expert IDs.}
+\clearpage
+\plothead{Full-layer command times at 512 tokens}
+Each bar stacks the median times for grouping, both projections, ReLU, output combination and the offset copy. The individual medians come from 20 repetitions. The bars exclude intervals between commands, so they describe where the GPU work occurs within the layer.
+\vfill
+\plotpair{moe_balanced_breakdown}{moe_skewed_breakdown}{Balanced (left) and skewed routing (right). With 64 rows per expert, balanced hybrid dispatch selects GEMM for every expert. The skewed workload concentrates 409 of the 512 tokens on one expert.}
+\vfill
+\plotpair{moe_mixed_breakdown}{moe_single_breakdown}{Mixed (left) and single-expert routing (right). In the mixed case the largest expert receives 472 rows. In the single-expert case hybrid and fixed GEMM issue the same two matrix kernels.}
+\vfill
+\begin{table}[h]
+\centering
+\caption{Hybrid execution with 512 tokens. Timings are medians in milliseconds.}
+\begin{tabular}{@{}lrrrrr@{}}\toprule
+Routing & Grouping & First projection & Second projection & Kernel sum & Wall time\\\midrule
+Balanced & 0.057 & 4.168 & 4.378 & 8.680 & 10.328\\
+Skewed & 0.078 & 4.492 & 4.846 & 9.472 & 11.431\\
+Mixed & 0.049 & 4.539 & 4.625 & 9.697 & 13.385\\
+Single expert & 0.050 & 4.326 & 4.658 & 9.421 & 11.514\\\bottomrule
+\end{tabular}
+\end{table}
+\noindent For mixed routing, the two projections together took just over 9 ms. The 13.385 ms wall time also includes resets, host dispatch and synchronization. The difference between these measures is why I used resident wall time to compare the full layer.
+\vfill
