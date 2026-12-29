@@ -249,3 +249,17 @@ __kernel void prefix_sum(
         }
     }
 }
+
+//Build both prefix sums in the same launch
+__kernel void grouped_prefix(
+    __global const uint* counts, __global uint* offsets,
+    __global uint* tile_offsets, const uint E, const uint tile
+) {
+    offsets[0] = 0;
+    tile_offsets[0] = 0;
+
+    for (uint e = 0; e < E; e++) {
+        offsets[e + 1] = offsets[e] + counts[e];
+        tile_offsets[e + 1] = tile_offsets[e] + (counts[e] + tile - 1) / tile;
+    }
+}

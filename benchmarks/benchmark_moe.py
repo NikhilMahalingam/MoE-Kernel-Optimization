@@ -9,7 +9,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 from moe_opencl.opencl_setup import setup_opencl
-from moe_opencl.gpu import allocate_grouping_buffers, allocate_expert_buffers, moe_resident, moe_timings
+from moe_opencl.gpu import allocate_grouping_buffers, allocate_expert_buffers, moe_resident, moe_timings, max_row_tiles
 
 '''
         Date 12/16/2026
@@ -27,7 +27,25 @@ RAW = ROOT / 'results' / 'raw'
 PLOTS = ROOT / 'results' / 'plots'
 
 
-def main(compare_cache=False):
+def dispatch_stats(events, submit_ms, counts, tile, method):
+    #Include every command on the in-order queue
+    profiles = [event.profile for event in events.values()]
+    gaps = sum(b.start - a.end for a, b in zip(profiles, profiles[1:])) / 1e6
+    launches = sum(name.startswith(("layer1_", "layer2_", "relu")) for name in events)
+
+    used = int(np.sum((counts + tile - 1) // tile))
+    if method == "grouped_gemm":
+        launched = max_row_tiles(int(counts.sum()), len(counts), tile)
+    elif method == "gemm":
+        launched = used
+    else:
+        #Only compare tile counts for the two fixed GEMM paths
+        used = launched = np.nan
+
+    return [submit_ms, gaps, launches, used, launched]
+
+
+def main(compare_cache=False, compare_grouped=False):
     RAW.mkdir(parents=True, exist_ok=True)
     PLOTS.mkdir(parents=True, exist_ok=True)
 
@@ -41,6 +59,10 @@ def main(compare_cache=False):
         original = cl.Program.from_int_ptr(program.int_ptr)
         methods = ["original", "kernels", "offsets", "both"]
         output = "moe_cache"
+
+    if compare_grouped:
+        methods = METHODS + ["grouped_gemm"]
+        output = "moe_grouped"
 
     rng = np.random.default_rng(42)
 
@@ -61,9 +83,13 @@ def main(compare_cache=False):
         "pipeline_ms"
     ]
 
+    extra = []
+    if compare_grouped:
+        extra = ["prefix_ms", "submit_ms", "gaps_ms", "expert_launches", "used_row_tiles", "launched_row_tiles"]
+
     with open(RAW / f"{output}.csv", "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["distribution", "tokens", "method", "wall_ms"] + stages)
+        writer.writerow(["distribution", "tokens", "method", "wall_ms"] + stages + extra)
 
         for distribution in ["balanced", "skewed", "mixed", "single"]:
             results = {method: [] for method in methods}
@@ -93,6 +119,7 @@ def main(compare_cache=False):
                     ids = np.zeros(T, dtype=np.int32)
 
                 rng.shuffle(ids)
+                counts = np.bincount(ids, minlength=E)
 
                 X_gpu = cl.Buffer(context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=X)
                 ids_gpu = cl.Buffer(context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ids)
@@ -132,13 +159,19 @@ def main(compare_cache=False):
 
                         events = moe_resident(queue, kernels, X_gpu, W1_gpu, W2_gpu, ids_gpu, weights_gpu, buffers, experts, T, D, F, E, 1, mode, True)
 
+                        if compare_grouped:
+                            submit_ms = (time.perf_counter() - start) * 1000
                         queue.finish()
 
                         wall_ms = (time.perf_counter() - start) * 1000
 
                         timings = moe_timings(events)
 
-                        samples[method].append([wall_ms] + [timings[s] for s in stages])
+                        sample = [wall_ms] + [timings[s] for s in stages]
+                        if compare_grouped:
+                            sample.append(timings["prefix_ms"])
+                            sample.extend(dispatch_stats(events, submit_ms, counts, program.tile_size, method))
+                        samples[method].append(sample)
 
                 #Save median timings
                 for method in methods:
@@ -190,6 +223,8 @@ def main(compare_cache=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--compare-cache", action="store_true", help="Compare kernel and offset reuse with hybrid dispatch")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--compare-grouped", action="store_true", help="Compare GPU grouped GEMM with cached per-expert launches")
+    group.add_argument("--compare-cache", action="store_true", help="Compare kernel and offset reuse with hybrid dispatch")
     args = parser.parse_args()
-    main(args.compare_cache)
+    main(args.compare_cache, args.compare_grouped)

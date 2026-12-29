@@ -1,4 +1,5 @@
-"""Compare the four OpenCL methods with an FP64 reference."""
+"""Compare OpenCL methods with an FP64 reference."""
+import argparse
 import csv
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def cpu_reference(X, W1, W2, ids, router_weights):
     return Y * router_weights[:, None]
 
 
-def main():
+def main(grouped=False):
     from moe_opencl.opencl_setup import setup_opencl
     from moe_opencl.gpu import moe_grouped_gpu
 
@@ -35,7 +36,9 @@ def main():
     W1 /= np.float32(np.sqrt(D))
     W2 /= np.float32(np.sqrt(F))
 
-    with (RAW / "accuracy.csv").open("w", newline="") as f:
+    methods = ["grouped_gemm"] if grouped else METHODS
+    output = "accuracy_grouped.csv" if grouped else "accuracy.csv"
+    with (RAW / output).open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["distribution", "tokens", "method", "max_error", "mae", "rmse", "allclose"])
         for distribution in ["balanced", "skewed", "single"]:
@@ -51,7 +54,7 @@ def main():
                     ids = np.zeros(T, dtype=np.int32)
                 rng.shuffle(ids)
                 expected = cpu_reference(X, W1, W2, ids, weights)
-                for method in METHODS:
+                for method in methods:
                     Y, _ = moe_grouped_gpu(context, queue, program, X, W1, W2, ids, weights, 1, method)
                     error = Y - expected
                     max_error = np.max(np.abs(error))
@@ -63,4 +66,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--grouped", action="store_true", help="Check grouped GEMM against the FP64 reference")
+    args = parser.parse_args()
+    main(args.grouped)

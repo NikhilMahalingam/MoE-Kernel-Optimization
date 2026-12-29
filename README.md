@@ -33,7 +33,24 @@ To measure host overhead, run `python -m benchmarks.benchmark_moe --compare-cach
 
 Compare `wall_ms` and `total_kernel_ms` in `results/raw/moe_cache.csv`. The plots use the `moe_cache_` prefix. Each host thread should use its own setup and buffers because kernel arguments and offsets change between calls.
 
-Run the individual studies separately.
+### Grouped expert execution
+
+`grouped_gemm` computes row tile offsets alongside token offsets on the GPU. Each work-group finds its expert from the tile offsets and uses the same tiled multiply as the per-expert GEMM. This removes the blocking offset read. With eight active experts, the two projections and ReLU take three launches instead of seventeen.
+
+```sh
+python -m benchmarks.benchmark_accuracy --grouped
+python -m benchmarks.benchmark_moe --compare-grouped
+```
+
+The first command checks the grouped outputs against FP64 in `results/raw/accuracy_grouped.csv`. The second writes `results/raw/moe_grouped.csv` and plots with the `moe_grouped_` prefix. Compare `gemm` with `grouped_gemm` to measure the scheduling change. Compare with `hybrid` to see whether that change helps on small experts.
+
+- `expert_launches` counts the projections and ReLU only.
+- `submit_ms` measures host time through the last enqueue, including any blocking offset read. It overlaps GPU work.
+- `gaps_ms` sums gaps between consecutive commands on this queue. It does not measure device-wide idle time.
+- `prefix_ms` includes tile metadata construction for grouped GEMM.
+- `used_row_tiles` and `launched_row_tiles` count row tiles per projection for fixed GEMM methods. Excess grouped tiles exit early.
+
+### Individual studies
 
 ```sh
 python -m benchmarks.device_info

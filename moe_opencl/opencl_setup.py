@@ -42,6 +42,7 @@ def setup_opencl(tile=16, gemv_wg=128):
     #Compile kernels
     options = [f"-DTILE={tile}", f"-DGEMV_WG={gemv_wg}"]
     program = cl.Program(context, kernel_code).build(options=options)
+    program.tile_size = tile
     cache_kernels(program)
     print("Device:", device.name)
 

@@ -6,7 +6,7 @@ from moe_opencl.cpu import moe_direct_cpu, moe_grouped_cpu
 from moe_opencl.gpu import allocate_expert_buffers, allocate_grouping_buffers, moe_grouped_gpu, moe_resident
 
 
-@pytest.mark.parametrize("method", ["naive", "gemv", "gemm", "hybrid"])
+@pytest.mark.parametrize("method", ["naive", "gemv", "gemm", "hybrid", "grouped_gemm"])
 def test_moe(opencl, method):
     context, queue, program = opencl
 
@@ -49,7 +49,7 @@ def test_hybrid_boundary(opencl):
     grouped = moe_grouped_cpu(X, W1, W2, ids, weights)
     np.testing.assert_allclose(grouped, expected, rtol=1e-4, atol=1e-4)
 
-    for method in ["naive", "gemv", "gemm", "hybrid"]:
+    for method in ["naive", "gemv", "gemm", "hybrid", "grouped_gemm"]:
         Y, _ = moe_grouped_gpu(*opencl, X, W1, W2, ids, weights, method=method)
         np.testing.assert_allclose(Y, expected, rtol=1e-4, atol=1e-4, err_msg=method)
         np.testing.assert_array_equal(Y[-1], 0)
@@ -84,3 +84,32 @@ def test_cached_dispatch(opencl):
         np.testing.assert_array_equal(offsets, [0, first, T])
         for kernel in kernels:
             assert getattr(program, kernel.function_name) is kernel
+
+
+@pytest.mark.parametrize("counts", [
+    [0, 0, 0, 0],
+    [0, 1, 0, 17],
+    [15, 16, 17, 0],
+    [33, 1, 1, 1],
+])
+@pytest.mark.parametrize("top_k", [1, 2])
+def test_grouped_gemm(opencl, counts, top_k):
+    rng = np.random.default_rng(42)
+    E, D, F = len(counts), 19, 35
+    ids = np.repeat(np.arange(E, dtype=np.int32), counts)
+    ids = np.append(ids, np.array([-1, -1], dtype=np.int32))
+    rng.shuffle(ids)
+
+    T = len(ids) // top_k
+    X = rng.normal(size=(T, D)).astype(np.float32)
+    W1 = rng.normal(0, 0.1, size=(E, F, D)).astype(np.float32)
+    W2 = rng.normal(0, 0.1, size=(E, D, F)).astype(np.float32)
+    weights = rng.random(len(ids), dtype=np.float32)
+
+    expected = moe_direct_cpu(X, W1, W2, ids, weights, top_k)
+    Y, timings = moe_grouped_gpu(*opencl, X, W1, W2, ids, weights, top_k, "grouped_gemm")
+
+    np.testing.assert_allclose(Y, expected, rtol=1e-4, atol=1e-4)
+    assert timings["offset_copy_ms"] == 0
+    assert timings["layer1_ms"] == timings["layer1_grouped_ms"]
+    assert timings["layer2_ms"] == timings["layer2_grouped_ms"]

@@ -42,3 +42,14 @@ __kernel void combine_outputs(
         Y[(size_t)t * D + d] = sum;
     }
 }
+
+//Skip unused rows when tokens are dropped
+__kernel void grouped_relu(
+    __global float* H, __global const uint* offsets,
+    const uint E, const uint F
+) {
+    size_t i = get_global_id(0);
+    if (i < (size_t)offsets[E] * F) {
+        H[i] = fmax(H[i], 0.0f);
+    }
+}

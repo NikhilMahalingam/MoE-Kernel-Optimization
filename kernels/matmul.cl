@@ -79,22 +79,15 @@ __kernel void gemv(
 //Tiled Matrix Matrix Multiplication
 //------------------------------------------------------
 
-__kernel void gemm(
-    __global float* Y, __global const float* X,
-    __global const float* W,
-    const unsigned int M, const unsigned int N, const unsigned int K,
-    const unsigned long X_offset, const unsigned long W_offset,
-    const unsigned long Y_offset
+inline void gemm_tile(
+    __global float* Y, __global const float* X, __global const float* W,
+    uint M, uint N, uint K, uint m,
+    __local float X_tile[][TILE], __local float W_tile[][TILE]
 ) {
-    __local float X_tile[TILE][TILE];
-    __local float W_tile[TILE][TILE];
-
     unsigned int tx = get_local_id(0);
     unsigned int ty = get_local_id(1);
 
     unsigned int n = get_global_id(0);
-    unsigned int m = get_global_id(1);
-
     unsigned int weight_row = get_group_id(0) * TILE + ty;
 
     float sum = 0.0f;
@@ -106,14 +99,14 @@ __kernel void gemm(
 
         //Load input tile
         if (m < M && k < K) {
-            X_tile[ty][tx] = X[X_offset + (size_t)m * K + k];
+            X_tile[ty][tx] = X[(size_t)m * K + k];
         } else {
             X_tile[ty][tx] = 0.0f;
         }
 
         //Load weight tile
         if (weight_row < N && k < K) {
-            W_tile[ty][tx] = W[W_offset + (size_t)weight_row * K + k];
+            W_tile[ty][tx] = W[(size_t)weight_row * K + k];
         } else {
             W_tile[ty][tx] = 0.0f;
         }
@@ -129,6 +122,46 @@ __kernel void gemm(
     }
 
     if (m < M && n < N) {
-        Y[Y_offset + (size_t)m * N + n] = sum;
+        Y[(size_t)m * N + n] = sum;
     }
+}
+
+__kernel void gemm(
+    __global float* Y, __global const float* X,
+    __global const float* W,
+    const unsigned int M, const unsigned int N, const unsigned int K,
+    const unsigned long X_offset, const unsigned long W_offset,
+    const unsigned long Y_offset
+) {
+    __local float X_tile[TILE][TILE];
+    __local float W_tile[TILE][TILE];
+
+    gemm_tile(Y + Y_offset, X + X_offset, W + W_offset, M, N, K, get_global_id(1), X_tile, W_tile);
+}
+
+//One launch for all experts
+__kernel void grouped_gemm(
+    __global float* Y, __global const float* X, __global const float* W,
+    __global const uint* offsets, __global const uint* tile_offsets,
+    const uint E, const uint N, const uint K
+) {
+    __local float X_tile[TILE][TILE];
+    __local float W_tile[TILE][TILE];
+
+    //The whole work-group owns one expert tile
+    uint tile = get_group_id(1);
+    if (tile >= tile_offsets[E]) {
+        return;
+    }
+
+    uint e = 0;
+    while (tile >= tile_offsets[e + 1]) {
+        e++;
+    }
+
+    size_t start = offsets[e];
+    uint M = offsets[e + 1] - start;
+    uint m = (tile - tile_offsets[e]) * TILE + get_local_id(1);
+
+    gemm_tile(Y + start * N, X + start * K, W + (size_t)e * N * K, M, N, K, m, X_tile, W_tile);
 }

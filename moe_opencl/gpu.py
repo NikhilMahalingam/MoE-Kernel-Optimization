@@ -174,6 +174,7 @@ def allocate_grouping_buffers(context, N, D, E):
 
     buffers = {
         "counts": cl.Buffer(context, cl.mem_flags.READ_WRITE, E * uint_bytes),
+        "tile_offsets": cl.Buffer(context, cl.mem_flags.READ_WRITE, (E + 1) * uint_bytes),
         "host_offsets": np.empty(E + 1, dtype=np.uint32),
         "offsets": cl.Buffer(context, cl.mem_flags.READ_WRITE, (E + 1) * uint_bytes),
         "cursor": cl.Buffer(context, cl.mem_flags.READ_WRITE, E * uint_bytes),
@@ -185,7 +186,7 @@ def allocate_grouping_buffers(context, N, D, E):
     return buffers
 
 #Launch all 4 kernels without transferring intermediate results to cpu
-def group_tokens_resident(queue, program, expert_ids_device, X_device, buffers, N, D, E, top_k=1, privatized=True):
+def group_tokens_resident(queue, program, expert_ids_device, X_device, buffers, N, D, E, top_k=1, privatized=True, grouped=False):
     if not 1 <= E <= MAX_EXPERTS:
         raise ValueError("Invalid number of experts")
     if not 0 <= N <= MAX_N:
@@ -218,7 +219,10 @@ def group_tokens_resident(queue, program, expert_ids_device, X_device, buffers, 
         events["count"] = count_kernel(queue, (count_size,), (BLOCK,), buffers["counts"], expert_ids_device, np.uint32(N), np.uint32(E))
 
     #Calculate expert offsets
-    events["prefix"] = program.prefix_sum(queue, (1,), (1,), buffers["counts"], buffers["offsets"], np.uint32(E))
+    if grouped:
+        events["prefix"] = program.grouped_prefix(queue, (1,), (1,), buffers["counts"], buffers["offsets"], buffers["tile_offsets"], np.uint32(E), np.uint32(program.tile_size))
+    else:
+        events["prefix"] = program.prefix_sum(queue, (1,), (1,), buffers["counts"], buffers["offsets"], np.uint32(E))
 
     if N == 0:
         return events
@@ -492,24 +496,53 @@ def grouped_experts_resident(queue, program, Xs_device, W1_device, W2_device, bu
 
     return events
 
+def max_row_tiles(N, E, tile):
+    #First row starts a tile, each extra tile needs another full tile of rows
+    active = min(N, E)
+    return active + (N - active) // tile
+
+
+def grouped_gemm_resident(queue, program, W1, W2, grouping, experts, N, D, F, E):
+    if N == 0:
+        return {}
+
+    tile = program.tile_size
+    rows = max_row_tiles(N, E, tile) * tile
+    local_size = (tile, tile)
+    offsets = grouping["offsets"]
+    tile_offsets = grouping["tile_offsets"]
+    events = {}
+
+    #Both projections use the same row tiles
+    events["layer1_grouped"] = program.grouped_gemm(queue, (round_up(F, tile), rows), local_size, experts["H"], grouping["Xs"], W1, offsets, tile_offsets, np.uint32(E), np.uint32(F), np.uint32(D))
+    events["relu"] = program.grouped_relu(queue, (round_up(N * F, BLOCK),), (BLOCK,), experts["H"], offsets, np.uint32(E), np.uint32(F))
+    events["layer2_grouped"] = program.grouped_gemm(queue, (round_up(D, tile), rows), local_size, experts["Ys"], experts["H"], W2, offsets, tile_offsets, np.uint32(E), np.uint32(D), np.uint32(F))
+
+    return events
+
+
 #***** Complete MoE Implementation **** - Important
 #-------------------------------------------------------
 
 def moe_resident(queue, program, X_device, W1_device, W2_device, expert_ids_device, router_weights_device, grouping_buffers, expert_buffers, T, D, F, E, top_k=1, method="naive", privatized=True):
     N = T * top_k
 
+    grouped = method == "grouped_gemm"
     #Group and gather assignments
-    events = group_tokens_resident(queue, program, expert_ids_device, X_device, grouping_buffers, N, D, E, top_k, privatized)
+    events = group_tokens_resident(queue, program, expert_ids_device, X_device, grouping_buffers, N, D, E, top_k, privatized, grouped)
 
-    #Reuse the host array between forward passes
-    offsets = grouping_buffers.get("host_offsets")
-    if offsets is None or offsets.size != E + 1:
-        offsets = np.empty(E + 1, dtype=np.uint32)
+    if grouped:
+        expert_events = grouped_gemm_resident(queue, program, W1_device, W2_device, grouping_buffers, expert_buffers, N, D, F, E)
+    else:
+        #Reuse the host array between forward passes
+        offsets = grouping_buffers.get("host_offsets")
+        if offsets is None or offsets.size != E + 1:
+            offsets = np.empty(E + 1, dtype=np.uint32)
 
-    events["offset_copy"] = cl.enqueue_copy(queue, offsets, grouping_buffers["offsets"], is_blocking=True)
+        events["offset_copy"] = cl.enqueue_copy(queue, offsets, grouping_buffers["offsets"], is_blocking=True)
 
-    #Perform expert computation
-    expert_events = grouped_experts_resident(queue, program, grouping_buffers["Xs"], W1_device, W2_device, expert_buffers, offsets, D, F, method)
+        #Perform expert computation
+        expert_events = grouped_experts_resident(queue, program, grouping_buffers["Xs"], W1_device, W2_device, expert_buffers, offsets, D, F, method)
 
     events.update(expert_events)
 
@@ -586,11 +619,12 @@ def moe_timings(events):
     for name, event in events.items():
         timings[name + "_ms"] = elapsed_ms(event)
 
+    timings.setdefault("offset_copy_ms", 0.0)
     grouping_names = ["count", "prefix", "scatter", "gather"]
 
     timings["grouping_ms"] = sum(timings.get(name + "_ms", 0.0) for name in grouping_names)
-    timings["layer1_ms"] = sum(value for name, value in timings.items() if name.startswith("layer1_expert"))
-    timings["layer2_ms"] = sum(value for name, value in timings.items() if name.startswith("layer2_expert"))
+    timings["layer1_ms"] = sum(value for name, value in timings.items() if name.startswith("layer1_"))
+    timings["layer2_ms"] = sum(value for name, value in timings.items() if name.startswith("layer2_"))
     timings["matmul_ms"] = timings["layer1_ms"] + timings["layer2_ms"]
 
     timings["total_kernel_ms"] = (
