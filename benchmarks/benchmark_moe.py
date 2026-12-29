@@ -1,3 +1,4 @@
+import argparse
 import csv
 import time
 from pathlib import Path
@@ -8,7 +9,6 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 from moe_opencl.opencl_setup import setup_opencl
-from moe_opencl.cpu import moe_grouped_cpu
 from moe_opencl.gpu import allocate_grouping_buffers, allocate_expert_buffers, moe_resident, moe_timings
 
 '''
@@ -27,12 +27,20 @@ RAW = ROOT / 'results' / 'raw'
 PLOTS = ROOT / 'results' / 'plots'
 
 
-def main():
+def main(compare_cache=False):
     RAW.mkdir(parents=True, exist_ok=True)
     PLOTS.mkdir(parents=True, exist_ok=True)
 
     context, queue, program = setup_opencl()
     mf = cl.mem_flags
+
+    methods = METHODS
+    output = "moe"
+    if compare_cache:
+        #Same compiled program, fresh kernel lookups
+        original = cl.Program.from_int_ptr(program.int_ptr)
+        methods = ["original", "kernels", "offsets", "both"]
+        output = "moe_cache"
 
     rng = np.random.default_rng(42)
 
@@ -53,12 +61,12 @@ def main():
         "pipeline_ms"
     ]
 
-    with open(RAW / "moe.csv", "w", newline="") as f:
+    with open(RAW / f"{output}.csv", "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["distribution", "tokens", "method", "wall_ms"] + stages)
 
         for distribution in ["balanced", "skewed", "mixed", "single"]:
-            results = {method: [] for method in METHODS}
+            results = {method: [] for method in methods}
 
             for T in SIZES:
                 X = rng.normal(size=(T, D)).astype(np.float32)
@@ -93,22 +101,36 @@ def main():
                 grouping = allocate_grouping_buffers(context, T, D, E)
                 experts = allocate_expert_buffers(context, T, T, D, F)
 
+                runs = {m: (program, grouping, m) for m in methods}
+                if compare_cache:
+                    #Share all device buffers across runs
+                    fresh = grouping.copy()
+                    del fresh["host_offsets"]
+                    runs = {
+                        "original": (original, fresh, "hybrid"),
+                        "kernels": (program, fresh, "hybrid"),
+                        "offsets": (original, grouping, "hybrid"),
+                        "both": (program, grouping, "hybrid")
+                    }
+
                 queue.finish()
 
-                samples = {method: [] for method in METHODS}
+                samples = {method: [] for method in methods}
 
                 #Warmup
-                for method in METHODS:
+                for method in methods:
+                    kernels, buffers, mode = runs[method]
                     for _ in range(WARMUP):
-                        moe_resident(queue, program, X_gpu, W1_gpu, W2_gpu, ids_gpu, weights_gpu, grouping, experts, T, D, F, E, 1, method, True)
+                        moe_resident(queue, kernels, X_gpu, W1_gpu, W2_gpu, ids_gpu, weights_gpu, buffers, experts, T, D, F, E, 1, mode, True)
                         queue.finish()
 
                 #Benchmark
                 for _ in range(REPEATS):
-                    for method in rng.permutation(METHODS):
+                    for method in rng.permutation(methods):
+                        kernels, buffers, mode = runs[method]
                         start = time.perf_counter()
 
-                        events = moe_resident(queue, program, X_gpu, W1_gpu, W2_gpu, ids_gpu, weights_gpu, grouping, experts, T, D, F, E, 1, method, True)
+                        events = moe_resident(queue, kernels, X_gpu, W1_gpu, W2_gpu, ids_gpu, weights_gpu, buffers, experts, T, D, F, E, 1, mode, True)
 
                         queue.finish()
 
@@ -119,7 +141,7 @@ def main():
                         samples[method].append([wall_ms] + [timings[s] for s in stages])
 
                 #Save median timings
-                for method in METHODS:
+                for method in methods:
                     medians = np.median(samples[method], axis=0)
 
                     results[method].append(medians)
@@ -133,7 +155,7 @@ def main():
             #Plot execution time
             plt.figure()
 
-            for method in METHODS:
+            for method in methods:
                 times = np.array(results[method])[:, 0]
                 plt.plot(SIZES, times, marker="o", label=method)
 
@@ -143,18 +165,18 @@ def main():
             plt.title(f"MoE: {distribution}")
             plt.legend()
             plt.tight_layout()
-            plt.savefig(PLOTS / f"moe_{distribution}_latency.png", dpi=150)
+            plt.savefig(PLOTS / f"{output}_{distribution}_latency.png", dpi=150)
             plt.close()
 
             #Plot time breakdown at 512 tokens
             plt.figure()
 
-            bottom = np.zeros(len(METHODS))
+            bottom = np.zeros(len(methods))
 
             for i, stage in enumerate(stages[:6]):
-                values = np.array([results[m][-1][i + 1] for m in METHODS])
+                values = np.array([results[m][-1][i + 1] for m in methods])
 
-                plt.bar(METHODS, values, bottom=bottom, label=stage)
+                plt.bar(methods, values, bottom=bottom, label=stage)
 
                 bottom += values
 
@@ -162,9 +184,12 @@ def main():
             plt.title(f"{distribution}, T={SIZES[-1]}")
             plt.legend(fontsize=8)
             plt.tight_layout()
-            plt.savefig(PLOTS / f"moe_{distribution}_breakdown.png", dpi=150)
+            plt.savefig(PLOTS / f"{output}_{distribution}_breakdown.png", dpi=150)
             plt.close()
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compare-cache", action="store_true", help="Compare kernel and offset reuse with hybrid dispatch")
+    args = parser.parse_args()
+    main(args.compare_cache)

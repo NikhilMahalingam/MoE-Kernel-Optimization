@@ -6,6 +6,12 @@ import pyopencl as cl
         Written by Nikhil Mahalingam
 '''
 
+def cache_kernels(program):
+    #Keep one handle per kernel for this program
+    for name in program.kernel_names.split(";"):
+        setattr(program, name, cl.Kernel(program, name))
+
+
 def setup_opencl(tile=16, gemv_wg=128):
     platforms = cl.get_platforms()
     device = None
@@ -24,18 +30,19 @@ def setup_opencl(tile=16, gemv_wg=128):
     if device is None:
         raise RuntimeError("NVIDIA GPU not found")
 
-    # Create context and command queue
+    #Create context and command queue
     context = cl.Context([device])
     queue = cl.CommandQueue(context, properties=cl.command_queue_properties.PROFILING_ENABLE)
 
-    # Load OpenCL kernels
+    #Load OpenCL kernels
     kernel_dir = Path(__file__).resolve().parent.parent / "kernels"
     kernel_files = ["grouping.cl", "matmul.cl", "operations.cl"]
     kernel_code = "\n".join((kernel_dir / filename).read_text() for filename in kernel_files)
 
-    # Compile kernels
+    #Compile kernels
     options = [f"-DTILE={tile}", f"-DGEMV_WG={gemv_wg}"]
     program = cl.Program(context, kernel_code).build(options=options)
+    cache_kernels(program)
     print("Device:", device.name)
 
     return context, queue, program

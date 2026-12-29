@@ -1,8 +1,9 @@
 import numpy as np
 import pytest
+import pyopencl as cl
 
 from moe_opencl.cpu import moe_direct_cpu, moe_grouped_cpu
-from moe_opencl.gpu import moe_grouped_gpu
+from moe_opencl.gpu import allocate_expert_buffers, allocate_grouping_buffers, moe_grouped_gpu, moe_resident
 
 
 @pytest.mark.parametrize("method", ["naive", "gemv", "gemm", "hybrid"])
@@ -52,3 +53,34 @@ def test_hybrid_boundary(opencl):
         Y, _ = moe_grouped_gpu(*opencl, X, W1, W2, ids, weights, method=method)
         np.testing.assert_allclose(Y, expected, rtol=1e-4, atol=1e-4, err_msg=method)
         np.testing.assert_array_equal(Y[-1], 0)
+
+
+def test_cached_dispatch(opencl):
+    context, queue, program = opencl
+    T, D, F, E = 9, 4, 8, 2
+    grouping = allocate_grouping_buffers(context, T, D, E)
+    experts = allocate_expert_buffers(context, T, T, D, F)
+    offsets = grouping["host_offsets"]
+    kernels = [program.gemv, program.gemm, program.count_privatized]
+
+    def upload(shape):
+        data = np.ones(shape, dtype=np.float32)
+        return cl.Buffer(context, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR, hostbuf=data)
+
+    X = upload((T, D))
+    W1 = upload((E, F, D))
+    W2 = upload((E, D, F))
+    weights = upload(T)
+    ids = cl.Buffer(context, cl.mem_flags.READ_ONLY, T * 4)
+
+    #Swap the large expert between calls
+    for first in [1, 8]:
+        routing = np.array([0] * first + [1] * (T - first), dtype=np.int32)
+        cl.enqueue_copy(queue, ids, routing)
+        events = moe_resident(queue, program, X, W1, W2, ids, weights, grouping, experts, T, D, F, E, method="hybrid")
+        events["combine"].wait()
+
+        assert grouping["host_offsets"] is offsets
+        np.testing.assert_array_equal(offsets, [0, first, T])
+        for kernel in kernels:
+            assert getattr(program, kernel.function_name) is kernel

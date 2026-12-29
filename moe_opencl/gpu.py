@@ -174,6 +174,7 @@ def allocate_grouping_buffers(context, N, D, E):
 
     buffers = {
         "counts": cl.Buffer(context, cl.mem_flags.READ_WRITE, E * uint_bytes),
+        "host_offsets": np.empty(E + 1, dtype=np.uint32),
         "offsets": cl.Buffer(context, cl.mem_flags.READ_WRITE, (E + 1) * uint_bytes),
         "cursor": cl.Buffer(context, cl.mem_flags.READ_WRITE, E * uint_bytes),
         "sorted_idx": cl.Buffer(context, cl.mem_flags.READ_WRITE, max(N, 1) * int_bytes),
@@ -500,8 +501,10 @@ def moe_resident(queue, program, X_device, W1_device, W2_device, expert_ids_devi
     #Group and gather assignments
     events = group_tokens_resident(queue, program, expert_ids_device, X_device, grouping_buffers, N, D, E, top_k, privatized)
 
-    #Retrieve offsets for expert kernel launches
-    offsets = np.empty(E + 1, dtype=np.uint32)
+    #Reuse the host array between forward passes
+    offsets = grouping_buffers.get("host_offsets")
+    if offsets is None or offsets.size != E + 1:
+        offsets = np.empty(E + 1, dtype=np.uint32)
 
     events["offset_copy"] = cl.enqueue_copy(queue, offsets, grouping_buffers["offsets"], is_blocking=True)
 

@@ -29,6 +29,10 @@ python -m benchmarks.benchmark_accuracy
 python -m benchmarks.benchmark_moe
 ```
 
+To measure host overhead, run `python -m benchmarks.benchmark_moe --compare-cache`. This keeps hybrid dispatch fixed and compares the original path, cached kernels, a reusable host offsets array, and both changes together. The uncached runs can trigger PyOpenCL's repeated kernel retrieval warning. The offsets still move to the CPU on every pass.
+
+Compare `wall_ms` and `total_kernel_ms` in `results/raw/moe_cache.csv`. The plots use the `moe_cache_` prefix. Each host thread should use its own setup and buffers because kernel arguments and offsets change between calls.
+
 Run the individual studies separately.
 
 ```sh

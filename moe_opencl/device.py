@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pyopencl as cl
 
+from moe_opencl.opencl_setup import cache_kernels
+
 
 KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernels"
 
@@ -31,4 +33,6 @@ def create_runtime():
 
 def build_kernel(context, filename):
     source = (KERNEL_DIR / filename).read_text(encoding="utf-8")
-    return cl.Program(context, source).build()
+    program = cl.Program(context, source).build()
+    cache_kernels(program)
+    return program
