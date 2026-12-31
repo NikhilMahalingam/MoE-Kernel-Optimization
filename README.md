@@ -80,6 +80,65 @@ For profiling, run `python -m benchmarks.profile_moe`. The [profiling directory]
 
 The full pipeline uses `kernels/grouping.cl`, `kernels/matmul.cl` and `kernels/operations.cl`. The original standalone kernels remain available through `python -m scripts.microbenchmark`.
 
+## Pretrained routing and workload benchmarks
+
+Start with the included Switch-Base-8 routing decisions. No model download is needed for these commands.
+
+```sh
+python -m benchmarks.benchmark_replay routes --limit 6 --output results/raw/preview.csv
+python -m benchmarks.benchmark_replay routes
+python -m benchmarks.benchmark_replay routes --traces results/traces/capacity --output results/raw/capacity.csv
+python -m benchmarks.benchmark_replay coverage
+python -m benchmarks.benchmark_replay tuning
+```
+
+The default device is an NVIDIA GPU. Use `--device` with part of an OpenCL device name to select another device. Use `--limit` for a shorter run. Each suite creates a new CSV in `results/raw`. Choose a different `--output` to repeat a run.
+
+| Suite | Inputs |
+| --- | --- |
+| routes | Recorded expert IDs and probabilities with synthetic FP32 activations and expert weights |
+| traces | Captured inputs, routing decisions, trained weights and sparse layer outputs |
+| coverage | 73 synthetic workloads covering 1–4096 tokens, 8/16/32 experts, 1/2/4/8 active experts and four levels of skew |
+| tuning | 11 synthetic workloads, tile edges 8/12/16 and thresholds 2 through 16 for both hybrid methods |
+
+Coverage varies one or more factors per workload. It does not run the full Cartesian product. Synthetic workloads are uncapped. Use tuning to select settings, then evaluate on the recorded routes with fixed settings such as `--tiles 12 --thresholds 8`.
+
+### CLBlast baseline
+
+Install the native CLBlast shared library. Add `--clblast` to any replay command to include per-expert FP32 SGEMM. If the library is outside the system search path, set its full path first. For example, in PowerShell you can run the following.
+
+```powershell
+$env:CLBLAST_LIBRARY = 'C:\path\to\clblast.dll'
+python -m benchmarks.benchmark_replay routes --clblast --output results/raw/routes_clblast.csv
+```
+
+CLBlast uses the same grouping, offset read, ReLU, and combination as the per-expert OpenCL kernels. It can run several internal kernels for one call. Compare resident wall times and queue spans across implementations.
+
+### Capture full traces
+
+Run the following from the repo root with PyTorch installed for your device. The optional dependencies pin the Transformers router interface. The capture script downloads a fixed revision of `google/switch-base-8`. Supply a UTF-8 text file with enough tokens for the requested windows.
+
+```sh
+python -m pip install -e ".[traces]"
+python -m scripts.capture_traces --text corpus.txt
+python -m benchmarks.benchmark_replay traces --clblast
+```
+
+Capture uses contiguous windows without padding, encoder and decoder blocks 1 and 11, and two greedy cached decoder steps of fixed length. The hook reads the post-capacity mask. Dropped assignments have ID -1. Each selected layer saves weights once. Inputs and model outputs stay under `data/switch` by default. Use a fresh `--output` directory for another capture and pass it to replay with `--traces`.
+
+The [included records](results/traces) come from [Alice's Adventures in Wonderland](https://www.gutenberg.org/cache/epub/11/pg11.txt) using the entire downloaded UTF-8 file, including its header. The two sets overlap. They are one text source and should not be treated as independent documents. Each manifest row identifies a layer invocation. Step -1 marks the encoder. The metadata includes file hashes and model details.
+
+```sh
+python -m scripts.capture_traces --text pg11.txt --samples 104 --batches 4 8 --lengths 32 128 --output data/alice
+python -m scripts.capture_traces --text pg11.txt --samples 2 --batches 1 2 --lengths 32 512 --output data/capacity
+```
+
+### Reading the CSV
+
+Each run checks outputs before five warmups and 20 timed passes in shuffled order. Input transfers, model inference and compilation are excluded. `wall_ms` includes submission and queue completion. `pipeline_ms` spans the first device command through output combination. `speedup_vs_best_fixed` divides the fastest enabled fixed median (GEMV, GEMM, grouped GEMM or CLBlast) by the method median for that workload and tile. Values above one beat that baseline.
+
+The CSV records maximum absolute error and elementwise agreement at `rtol=atol=1e-4`. Some pretrained activations have very large magnitudes. Replay stops if any token's L2 error divided by `max(1, reference L2 norm)` exceeds 1e-4, or if any dropped output is nonzero. An elementwise failure stays visible even when the row check passes.
+
 ## Report
 
 Run `pdflatex main.tex` twice from [docs/source](docs/source) with IEEEtran installed. The source uses the plots in this repository.
