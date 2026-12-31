@@ -186,7 +186,7 @@ def allocate_grouping_buffers(context, N, D, E):
     return buffers
 
 #Launch all 4 kernels without transferring intermediate results to cpu
-def group_tokens_resident(queue, program, expert_ids_device, X_device, buffers, N, D, E, top_k=1, privatized=True, grouped=False):
+def group_tokens_resident(queue, program, expert_ids_device, X_device, buffers, N, D, E, top_k=1, privatized=True, grouped=False, threshold=0):
     if not 1 <= E <= MAX_EXPERTS:
         raise ValueError("Invalid number of experts")
     if not 0 <= N <= MAX_N:
@@ -220,7 +220,7 @@ def group_tokens_resident(queue, program, expert_ids_device, X_device, buffers, 
 
     #Calculate expert offsets
     if grouped:
-        events["prefix"] = program.grouped_prefix(queue, (1,), (1,), buffers["counts"], buffers["offsets"], buffers["tile_offsets"], np.uint32(E), np.uint32(program.tile_size))
+        events["prefix"] = program.grouped_prefix(queue, (1,), (1,), buffers["counts"], buffers["offsets"], buffers["tile_offsets"], np.uint32(E), np.uint32(program.tile_size), np.uint32(threshold))
     else:
         events["prefix"] = program.prefix_sum(queue, (1,), (1,), buffers["counts"], buffers["offsets"], np.uint32(E))
 
@@ -496,27 +496,33 @@ def grouped_experts_resident(queue, program, Xs_device, W1_device, W2_device, bu
 
     return events
 
-def max_row_tiles(N, E, tile):
-    #First row starts a tile, each extra tile needs another full tile of rows
-    active = min(N, E)
-    return active + (N - active) // tile
+def max_row_tiles(N, E, tile, threshold=0):
+    #Reserve one group per small row, then one per extra full tile
+    rows = min(N, E * max(1, threshold - 1))
+    return rows + (N - rows) // tile
 
 
-def grouped_gemm_resident(queue, program, W1, W2, grouping, experts, N, D, F, E):
+def grouped_gemm_resident(queue, program, W1, W2, grouping, experts, N, D, F, E, threshold=0):
     if N == 0:
         return {}
 
+    kernel = program.grouped_gemm
+    args = ()
+    if threshold:
+        kernel = program.grouped_hybrid
+        args = (np.uint32(threshold),)
+
     tile = program.tile_size
-    rows = max_row_tiles(N, E, tile) * tile
+    rows = max_row_tiles(N, E, tile, threshold) * tile
     local_size = (tile, tile)
     offsets = grouping["offsets"]
     tile_offsets = grouping["tile_offsets"]
     events = {}
 
     #Both projections use the same row tiles
-    events["layer1_grouped"] = program.grouped_gemm(queue, (round_up(F, tile), rows), local_size, experts["H"], grouping["Xs"], W1, offsets, tile_offsets, np.uint32(E), np.uint32(F), np.uint32(D))
+    events["layer1_grouped"] = kernel(queue, (round_up(F, tile), rows), local_size, experts["H"], grouping["Xs"], W1, offsets, tile_offsets, np.uint32(E), np.uint32(F), np.uint32(D), *args)
     events["relu"] = program.grouped_relu(queue, (round_up(N * F, BLOCK),), (BLOCK,), experts["H"], offsets, np.uint32(E), np.uint32(F))
-    events["layer2_grouped"] = program.grouped_gemm(queue, (round_up(D, tile), rows), local_size, experts["Ys"], experts["H"], W2, offsets, tile_offsets, np.uint32(E), np.uint32(D), np.uint32(F))
+    events["layer2_grouped"] = kernel(queue, (round_up(D, tile), rows), local_size, experts["Ys"], experts["H"], W2, offsets, tile_offsets, np.uint32(E), np.uint32(D), np.uint32(F), *args)
 
     return events
 
@@ -527,12 +533,14 @@ def grouped_gemm_resident(queue, program, W1, W2, grouping, experts, N, D, F, E)
 def moe_resident(queue, program, X_device, W1_device, W2_device, expert_ids_device, router_weights_device, grouping_buffers, expert_buffers, T, D, F, E, top_k=1, method="naive", privatized=True):
     N = T * top_k
 
-    grouped = method == "grouped_gemm"
+    grouped = method in ("grouped_gemm", "grouped_hybrid")
+    threshold = GEMV_THRESHOLD if method == "grouped_hybrid" else 0
+
     #Group and gather assignments
-    events = group_tokens_resident(queue, program, expert_ids_device, X_device, grouping_buffers, N, D, E, top_k, privatized, grouped)
+    events = group_tokens_resident(queue, program, expert_ids_device, X_device, grouping_buffers, N, D, E, top_k, privatized, grouped, threshold)
 
     if grouped:
-        expert_events = grouped_gemm_resident(queue, program, W1_device, W2_device, grouping_buffers, expert_buffers, N, D, F, E)
+        expert_events = grouped_gemm_resident(queue, program, W1_device, W2_device, grouping_buffers, expert_buffers, N, D, F, E, threshold)
     else:
         #Reuse the host array between forward passes
         offsets = grouping_buffers.get("host_offsets")

@@ -139,15 +139,43 @@ __kernel void gemm(
     gemm_tile(Y + Y_offset, X + X_offset, W + W_offset, M, N, K, get_global_id(1), X_tile, W_tile);
 }
 
+//Each local row computes one output feature
+inline void gemv_row(
+    __global float* Y, __global const float* X, __global const float* W,
+    uint N, uint K, __local float partial[TILE][TILE]
+) {
+    uint tx = get_local_id(0);
+    uint ty = get_local_id(1);
+    uint n = get_group_id(0) * TILE + ty;
+    float sum = 0.0f;
+
+    if (n < N) {
+        for (uint k = tx; k < K; k += TILE) {
+            sum += X[k] * W[(size_t)n * K + k];
+        }
+    }
+    partial[ty][tx] = sum;
+
+    //Keep the extra term for odd reduction sizes
+    for (uint active = TILE; active > 1; active = (active + 1) / 2) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (tx < active / 2) {
+            partial[ty][tx] += partial[ty][tx + (active + 1) / 2];
+        }
+    }
+
+    if (tx == 0 && n < N) {
+        Y[n] = partial[ty][0];
+    }
+}
+
 //One launch for all experts
-__kernel void grouped_gemm(
+inline void expert_tile(
     __global float* Y, __global const float* X, __global const float* W,
     __global const uint* offsets, __global const uint* tile_offsets,
-    const uint E, const uint N, const uint K
+    uint E, uint N, uint K, uint threshold,
+    __local float X_tile[][TILE], __local float W_tile[][TILE]
 ) {
-    __local float X_tile[TILE][TILE];
-    __local float W_tile[TILE][TILE];
-
     //The whole work-group owns one expert tile
     uint tile = get_group_id(1);
     if (tile >= tile_offsets[E]) {
@@ -161,7 +189,37 @@ __kernel void grouped_gemm(
 
     size_t start = offsets[e];
     uint M = offsets[e + 1] - start;
-    uint m = (tile - tile_offsets[e]) * TILE + get_local_id(1);
+    uint index = tile - tile_offsets[e];
+    W += (size_t)e * N * K;
 
-    gemm_tile(Y + start * N, X + start * K, W + (size_t)e * N * K, M, N, K, m, X_tile, W_tile);
+    //All threads in the group take the same path
+    if (M < threshold) {
+        size_t row = start + index;
+        gemv_row(Y + row * N, X + row * K, W, N, K, X_tile);
+    } else {
+        uint m = index * TILE + get_local_id(1);
+        gemm_tile(Y + start * N, X + start * K, W, M, N, K, m, X_tile, W_tile);
+    }
+}
+
+__kernel void grouped_gemm(
+    __global float* Y, __global const float* X, __global const float* W,
+    __global const uint* offsets, __global const uint* tile_offsets,
+    const uint E, const uint N, const uint K
+) {
+    __local float X_tile[TILE][TILE];
+    __local float W_tile[TILE][TILE];
+
+    expert_tile(Y, X, W, offsets, tile_offsets, E, N, K, 0, X_tile, W_tile);
+}
+
+__kernel void grouped_hybrid(
+    __global float* Y, __global const float* X, __global const float* W,
+    __global const uint* offsets, __global const uint* tile_offsets,
+    const uint E, const uint N, const uint K, const uint threshold
+) {
+    __local float X_tile[TILE][TILE];
+    __local float W_tile[TILE][TILE];
+
+    expert_tile(Y, X, W, offsets, tile_offsets, E, N, K, threshold, X_tile, W_tile);
 }

@@ -24,7 +24,7 @@ def cpu_reference(X, W1, W2, ids, router_weights):
     return Y * router_weights[:, None]
 
 
-def main(grouped=False):
+def main(grouped=False, hybrid=False):
     from moe_opencl.opencl_setup import setup_opencl
     from moe_opencl.gpu import moe_grouped_gpu
 
@@ -38,6 +38,10 @@ def main(grouped=False):
 
     methods = ["grouped_gemm"] if grouped else METHODS
     output = "accuracy_grouped.csv" if grouped else "accuracy.csv"
+    if hybrid:
+        methods = ["grouped_hybrid"]
+        output = "accuracy_grouped_hybrid.csv"
+
     with (RAW / output).open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["distribution", "tokens", "method", "max_error", "mae", "rmse", "allclose"])
@@ -67,6 +71,8 @@ def main(grouped=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--grouped", action="store_true", help="Check grouped GEMM against the FP64 reference")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--grouped-hybrid", action="store_true", help="Check grouped hybrid against the FP64 reference")
+    group.add_argument("--grouped", action="store_true", help="Check grouped GEMM against the FP64 reference")
     args = parser.parse_args()
-    main(args.grouped)
+    main(args.grouped, args.grouped_hybrid)

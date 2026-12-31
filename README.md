@@ -50,6 +50,19 @@ The first command checks the grouped outputs against FP64 in `results/raw/accura
 - `prefix_ms` includes tile metadata construction for grouped GEMM.
 - `used_row_tiles` and `launched_row_tiles` count row tiles per projection for fixed GEMM methods. Excess grouped tiles exit early.
 
+### Grouped hybrid execution
+
+`grouped_hybrid` keeps both projections and ReLU on the GPU in three launches. The prefix kernel assigns one row per work-group for experts with 1–7 tokens and one row tile per group for larger experts. Empty experts get no tiles. Each group computes a block of output features.
+
+The small path uses one local row per dot product, so the original eight-token crossover needs to be remeasured for this layout. The grid reserves room for small experts. Check `used_row_tiles` against `launched_row_tiles` to see how much of that grid exits early.
+
+```sh
+python -m benchmarks.benchmark_accuracy --grouped-hybrid
+python -m benchmarks.benchmark_moe --compare-hybrid
+```
+
+Results go to `results/raw/accuracy_grouped_hybrid.csv` and `results/raw/moe_grouped_hybrid.csv`. The plots use the `moe_grouped_hybrid_` prefix. Compare resident wall time with `grouped_gemm` and the cached `hybrid`, `gemm` and `gemv` paths on the same inputs.
+
 ### Individual studies
 
 ```sh

@@ -9,7 +9,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 from moe_opencl.opencl_setup import setup_opencl
-from moe_opencl.gpu import allocate_grouping_buffers, allocate_expert_buffers, moe_resident, moe_timings, max_row_tiles
+from moe_opencl.gpu import allocate_grouping_buffers, allocate_expert_buffers, moe_resident, moe_timings, max_row_tiles, GEMV_THRESHOLD
 
 '''
         Date 12/16/2026
@@ -33,19 +33,23 @@ def dispatch_stats(events, submit_ms, counts, tile, method):
     gaps = sum(b.start - a.end for a, b in zip(profiles, profiles[1:])) / 1e6
     launches = sum(name.startswith(("layer1_", "layer2_", "relu")) for name in events)
 
-    used = int(np.sum((counts + tile - 1) // tile))
-    if method == "grouped_gemm":
+    tiles = (counts + tile - 1) // tile
+    used = int(tiles.sum())
+    if method == "grouped_hybrid":
+        used = int(np.where(counts < GEMV_THRESHOLD, counts, tiles).sum())
+        launched = max_row_tiles(int(counts.sum()), len(counts), tile, GEMV_THRESHOLD)
+    elif method == "grouped_gemm":
         launched = max_row_tiles(int(counts.sum()), len(counts), tile)
     elif method == "gemm":
         launched = used
     else:
-        #Only compare tile counts for the two fixed GEMM paths
+        #Per-expert GEMV uses a different grid
         used = launched = np.nan
 
     return [submit_ms, gaps, launches, used, launched]
 
 
-def main(compare_cache=False, compare_grouped=False):
+def main(compare_cache=False, compare_grouped=False, compare_hybrid=False):
     RAW.mkdir(parents=True, exist_ok=True)
     PLOTS.mkdir(parents=True, exist_ok=True)
 
@@ -64,6 +68,11 @@ def main(compare_cache=False, compare_grouped=False):
         methods = METHODS + ["grouped_gemm"]
         output = "moe_grouped"
 
+    if compare_hybrid:
+        methods = ["gemv", "gemm", "hybrid", "grouped_gemm", "grouped_hybrid"]
+        output = "moe_grouped_hybrid"
+
+    profile_dispatch = compare_grouped or compare_hybrid
     rng = np.random.default_rng(42)
 
     W1 = rng.normal(size=(E, F, D)).astype(np.float32) / np.float32(np.sqrt(D))
@@ -84,7 +93,7 @@ def main(compare_cache=False, compare_grouped=False):
     ]
 
     extra = []
-    if compare_grouped:
+    if profile_dispatch:
         extra = ["prefix_ms", "submit_ms", "gaps_ms", "expert_launches", "used_row_tiles", "launched_row_tiles"]
 
     with open(RAW / f"{output}.csv", "w", newline="") as f:
@@ -159,7 +168,7 @@ def main(compare_cache=False, compare_grouped=False):
 
                         events = moe_resident(queue, kernels, X_gpu, W1_gpu, W2_gpu, ids_gpu, weights_gpu, buffers, experts, T, D, F, E, 1, mode, True)
 
-                        if compare_grouped:
+                        if profile_dispatch:
                             submit_ms = (time.perf_counter() - start) * 1000
                         queue.finish()
 
@@ -168,7 +177,7 @@ def main(compare_cache=False, compare_grouped=False):
                         timings = moe_timings(events)
 
                         sample = [wall_ms] + [timings[s] for s in stages]
-                        if compare_grouped:
+                        if profile_dispatch:
                             sample.append(timings["prefix_ms"])
                             sample.extend(dispatch_stats(events, submit_ms, counts, program.tile_size, method))
                         samples[method].append(sample)
@@ -224,7 +233,8 @@ def main(compare_cache=False, compare_grouped=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--compare-hybrid", action="store_true", help="Compare grouped hybrid with grouped GEMM and cached baselines")
     group.add_argument("--compare-grouped", action="store_true", help="Compare GPU grouped GEMM with cached per-expert launches")
     group.add_argument("--compare-cache", action="store_true", help="Compare kernel and offset reuse with hybrid dispatch")
     args = parser.parse_args()
-    main(args.compare_cache, args.compare_grouped)
+    main(args.compare_cache, args.compare_grouped, args.compare_hybrid)
