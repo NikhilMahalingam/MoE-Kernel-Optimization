@@ -1,5 +1,6 @@
 import numpy as np
 import pyopencl as cl
+from moe_opencl.clblast import clblast_gemm
 from moe_opencl.opencl_setup import round_up, elapsed_ms
 
 '''
@@ -315,8 +316,8 @@ def grouping_timings(events):
 #Matrix Multiplication
 #-------------------------------------------------------
 
-def matmul_resident(queue, program, Y_device, X_device, W_device, M, N, K, method="naive",  X_offset=0, W_offset=0, Y_offset=0, tile=16, gemv_wg=128):
-    if method not in ("naive", "gemv", "gemm", "hybrid"):
+def matmul_resident(queue, program, Y_device, X_device, W_device, M, N, K, method="naive",  X_offset=0, W_offset=0, Y_offset=0, tile=None, gemv_wg=None):
+    if method not in ("naive", "gemv", "gemm", "hybrid", "clblast"):
         raise ValueError("Invalid multiplication method")
 
     if M < 0 or N < 1 or K < 1:
@@ -327,6 +328,15 @@ def matmul_resident(queue, program, Y_device, X_device, W_device, M, N, K, metho
 
     if M == 0:
         return None
+
+    if method == "clblast":
+        return clblast_gemm(queue, Y_device, X_device, W_device, M, N, K, X_offset, W_offset, Y_offset)
+
+    #Match the work-group to the compiled kernel
+    if tile is None:
+        tile = program.tile_size
+    if gemv_wg is None:
+        gemv_wg = program.gemv_wg
 
     #Naive matrix multiplication
     if method == "naive":
@@ -442,7 +452,7 @@ def allocate_expert_buffers(context, N, T, D, F):
 
 #To use only one ReLU kernel lauch, the first loop performs the first linear layer for all experts
 #Then we apply ReLU to the entire valid hidden activation buffer. Finally, the second loop performs the second linear layer
-def grouped_experts_resident(queue, program, Xs_device, W1_device, W2_device, buffers, offsets, D, F, method="naive"):
+def grouped_experts_resident(queue, program, Xs_device, W1_device, W2_device, buffers, offsets, D, F, method="naive", threshold=GEMV_THRESHOLD):
     E = len(offsets) - 1
     N_valid = int(offsets[-1])
 
@@ -461,7 +471,7 @@ def grouped_experts_resident(queue, program, Xs_device, W1_device, W2_device, bu
         #Here we know when GEMV performs better than GEMM so we add "workload-aware" scheduling
         m = method
         if method == "hybrid":
-            m = "gemv" if M < GEMV_THRESHOLD else "gemm"
+            m = "gemv" if M < threshold else "gemm"
 
         X_offset = start * D
         W_offset = e * F * D
@@ -485,7 +495,7 @@ def grouped_experts_resident(queue, program, Xs_device, W1_device, W2_device, bu
             continue
 
         if method == "hybrid":
-            m = "gemv" if M < GEMV_THRESHOLD else "gemm"
+            m = "gemv" if M < threshold else "gemm"
 
         X_offset = start * F
         W_offset = e * D * F
@@ -530,11 +540,12 @@ def grouped_gemm_resident(queue, program, W1, W2, grouping, experts, N, D, F, E,
 #***** Complete MoE Implementation **** - Important
 #-------------------------------------------------------
 
-def moe_resident(queue, program, X_device, W1_device, W2_device, expert_ids_device, router_weights_device, grouping_buffers, expert_buffers, T, D, F, E, top_k=1, method="naive", privatized=True):
+def moe_resident(queue, program, X_device, W1_device, W2_device, expert_ids_device, router_weights_device, grouping_buffers, expert_buffers, T, D, F, E, top_k=1, method="naive", privatized=True, threshold=GEMV_THRESHOLD):
     N = T * top_k
 
     grouped = method in ("grouped_gemm", "grouped_hybrid")
-    threshold = GEMV_THRESHOLD if method == "grouped_hybrid" else 0
+    if method == "grouped_gemm":
+        threshold = 0
 
     #Group and gather assignments
     events = group_tokens_resident(queue, program, expert_ids_device, X_device, grouping_buffers, N, D, E, top_k, privatized, grouped, threshold)
@@ -550,7 +561,7 @@ def moe_resident(queue, program, X_device, W1_device, W2_device, expert_ids_devi
         events["offset_copy"] = cl.enqueue_copy(queue, offsets, grouping_buffers["offsets"], is_blocking=True)
 
         #Perform expert computation
-        expert_events = grouped_experts_resident(queue, program, grouping_buffers["Xs"], W1_device, W2_device, expert_buffers, offsets, D, F, method)
+        expert_events = grouped_experts_resident(queue, program, grouping_buffers["Xs"], W1_device, W2_device, expert_buffers, offsets, D, F, method, threshold)
 
     events.update(expert_events)
 

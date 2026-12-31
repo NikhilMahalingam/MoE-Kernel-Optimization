@@ -12,22 +12,26 @@ def cache_kernels(program):
         setattr(program, name, cl.Kernel(program, name))
 
 
-def setup_opencl(tile=16, gemv_wg=128):
+def setup_opencl(tile=16, gemv_wg=128, device_name=None):
     platforms = cl.get_platforms()
     device = None
 
-    #Find an NVIDIA GPU
+    #Default to NVIDIA unless a device is requested
     for platform in platforms:
         for dev in platform.get_devices():
-            if "NVIDIA" in dev.vendor:
-                if dev.type & cl.device_type.GPU:
+            if device_name:
+                if device_name.lower() in dev.name.lower():
                     device = dev
                     break
-
+            elif "NVIDIA" in dev.vendor and dev.type & cl.device_type.GPU:
+                device = dev
+                break
         if device is not None:
             break
 
     if device is None:
+        if device_name:
+            raise RuntimeError(f"OpenCL device not found: {device_name}")
         raise RuntimeError("NVIDIA GPU not found")
 
     #Create context and command queue
@@ -42,6 +46,7 @@ def setup_opencl(tile=16, gemv_wg=128):
     #Compile kernels
     options = [f"-DTILE={tile}", f"-DGEMV_WG={gemv_wg}"]
     program = cl.Program(context, kernel_code).build(options=options)
+    program.gemv_wg = gemv_wg
     program.tile_size = tile
     cache_kernels(program)
     print("Device:", device.name)
