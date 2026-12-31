@@ -1,0 +1,25 @@
+{
+  "model": "google/switch-base-8",
+  "revision": "92fe2d22b024d9937146fe097ba3d3a7ba146e1b",
+  "torch": "2.16.0+cpu",
+  "transformers": "4.57.6",
+  "device": "cpu",
+  "text_sha256": "9a6730d17a67f0a73034ab7df4b86779e67c8e19f6a64e1c5d81d0a697288278",
+  "capacity": 64,
+  "samples": 104,
+  "batches": [
+    4,
+    8
+  ],
+  "lengths": [
+    32,
+    128
+  ],
+  "steps": 2,
+  "layers": [
+    1,
+    11
+  ],
+  "weights_sha256": "ff91705b718f692fa0c994a49d094154583db40b536e80f20f52e05498ff6856",
+  "source": "https://www.gutenberg.org/cache/epub/11/pg11.txt"
+}
